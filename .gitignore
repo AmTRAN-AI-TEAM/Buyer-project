@@ -11,6 +11,7 @@ output/RAKEN/*
 # Python
 __pycache__/
 *.py[cod]
+*.class
 .venv/
 venv/
 
@@ -33,3 +34,7 @@ intput/**/*.xlsx
 ctb_eta_days.ini
 AVTC_ctb_eta_days.ini
 Raken_ctb_eta_days.ini
+
+# Local tool outputs
+tools/output/
+tools/vendor/
