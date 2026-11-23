@@ -123,6 +123,10 @@ pip install -r requirements.txt
 # 最常用：自動抓 input/AVTC、input/RAKEN 下的檔案，產出到 output/
 python generate_buyer_reports.py
 
+# 只處理單一工廠（AVTC 或 RAKEN）
+python generate_buyer_reports.py --customer AVTC
+python generate_buyer_reports.py --customer RAKEN
+
 # 產出後順便跟來源檔內既有的人工整理版逐格對帳
 python generate_buyer_reports.py --compare
 ```
@@ -469,6 +473,7 @@ RAKEN CTB 有 CTB sheet 時會沿用光學 CTB 版型；沒有 CTB sheet 時會�
 | 參數 | 說明 |
 |---|---|
 | `--input-dir` / `--out-dir` | 輸入 / 輸出資料夾 |
+| `--customer AVTC\|RAKEN` | 只處理指定工廠；省略時處理所有有輸入資料的工廠 |
 | `--dps` / `--pp` | 明確指定來源檔 |
 | `--skip-dps` / `--skip-pp` / `--skip-dps-pp` / `--skip-ctb` | 略過指定報表 |
 | `--include-star-parts` | 保留結尾帶 `*` 的 DPS 料號 |

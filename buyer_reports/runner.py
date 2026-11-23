@@ -128,6 +128,15 @@ def find_input_candidates(
 def find_input(input_dir: Path, patterns: Sequence[str], kind: str) -> Path:
     return find_input_candidates(input_dir, patterns, kind)[0]
 
+
+def parse_customer_arg(value: str) -> str:
+    """Normalize the CLI customer selector while accepting upper-case input."""
+    customer = value.strip().casefold()
+    if customer not in {"avtc", "raken"}:
+        raise argparse.ArgumentTypeError("--customer 只能是 AVTC 或 RAKEN")
+    return customer
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -142,6 +151,13 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
                         help="輸入資料夾")
     parser.add_argument("--out-dir", type=Path, default=project_root / "output",
                         help="輸出資料夾（不存在會自動建立）")
+    parser.add_argument(
+        "--customer",
+        type=parse_customer_arg,
+        default=None,
+        metavar="AVTC|RAKEN",
+        help="只處理指定工廠；省略時處理所有有輸入資料的工廠",
+    )
     parser.add_argument("--dps", type=Path, default=None,
                         help="DPS 來源檔；省略時於輸入資料夾自動尋找")
     parser.add_argument("--pp", type=Path, default=None,
@@ -388,6 +404,7 @@ def should_prompt_customer_scope(args) -> bool:
         is_frozen_app()
         and sys.platform.startswith("win")
         and not args.quiet
+        and args.customer is None
         and args.dps is None
         and args.pp is None
     )
@@ -2674,7 +2691,7 @@ def main() -> int:
         args.dps_part_number_headers = sheet_config["dps_part_number_headers"]
         args.pp_part_number_field_keywords = sheet_config["pp_part_number_field_keywords"]
         args.customers = sheet_config["customers"]
-        args.customer_scope = "all"
+        args.customer_scope = args.customer or "all"
         if should_prompt_customer_scope(args):
             selected_scope = select_customer_scope()
             if selected_scope is None:
