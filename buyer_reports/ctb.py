@@ -38,17 +38,34 @@ CTB_SHEET = "CTB"
 CTB_TEMPLATE_SHEET_NAMES = (CTB_SHEET, "CTB-排程")
 CTB_TEMPLATE_FILE_KEYWORD = "CTB"
 CTB_TEMPLATE_SHEET_KEYWORD = "CTB"
-CTB_TEMPLATE_PRESERVED_STATIC_COLS = frozenset({1, 6, 7})
+# AVTC 固定使用 1123 版型：P 欄是 row type，Q 欄開始是期間。
+# 這組欄位只供 AVTC template flow 使用；RAKEN 有自己的欄位定義。
+AVTC_TEMPLATE_TYPE_COL = 5       # SET / SMT / JIT
+AVTC_TEMPLATE_LT_COL = 6        # LT
+AVTC_TEMPLATE_MOQ_COL = 7       # MOQ（目前只保留，不參與計算）
+AVTC_TEMPLATE_CODE_COL = 8       # Supplier site / Code
+AVTC_TEMPLATE_VENDOR_COL = 10    # Vendor
+AVTC_TEMPLATE_OVER_SHORTAGE_COL = 13  # M
+AVTC_TEMPLATE_PO_REMAIN_COL = 14      # N
+AVTC_TEMPLATE_TOTAL_COL = 15          # O
+AVTC_TEMPLATE_ROW_TYPE_COL = 16       # P / ETA目標
+AVTC_TEMPLATE_FIRST_PERIOD_COL = 17   # Q
 CTB_BOM_SHEET = "BOM1"
 CTB_OVER_SHORTAGE_SHEET = "over shortage"
 CTB_OPEN_PO_SHEET = "open po"
 CTB_DPS_PP_SHEET = "DPS+PP"
+# 保留舊版程式新建 CTB 版面的欄位常數；AVTC 未來固定走 template flow。
 CTB_ROW_TYPE_COL = 13
 CTB_FIRST_PERIOD_COL = 14
 ETA_LEAD_DAYS = DEFAULT_CTB_ETA_LEAD_DAYS
 CTB_OVER_SHORTAGE_COL = 10
 CTB_PO_REMAIN_COL = 11
 CTB_TOTAL_COL = 12
+AVTC_ETA_LEAD_DAYS = {
+    "set": 14,
+    "smt": 28,
+    "jit": 7,
+}
 NEGATIVE_FONT_COLOR = "FFFF0000"
 WEEKDAY_LABELS = {
     "mon",
@@ -215,6 +232,34 @@ def workbook_is_ctb_template(path: Path) -> bool:
     )
 
 
+def _is_fixed_avtc_template_sheet(ws) -> bool:
+    type_header = normalize_label(ws.cell(4, AVTC_TEMPLATE_TYPE_COL).value)
+    moq_header = normalize_label(ws.cell(4, AVTC_TEMPLATE_MOQ_COL).value)
+    row_type_header = normalize_label(ws.cell(4, AVTC_TEMPLATE_ROW_TYPE_COL).value)
+    return (
+        "smt" in type_header
+        and "set" in type_header
+        and "jit" in type_header
+        and moq_header == "moq"
+        and "eta" in row_type_header
+        and _parse_date(ws.cell(4, AVTC_TEMPLATE_FIRST_PERIOD_COL).value) is not None
+    )
+
+
+def workbook_is_fixed_avtc_template(path: Path) -> bool:
+    if not workbook_is_ctb_template(path):
+        return False
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except Exception:  # noqa: BLE001 - caller treats unreadable files as non-candidates
+        return False
+    try:
+        sheet_name = _ctb_template_sheet_name(wb)
+        return sheet_name is not None and _is_fixed_avtc_template_sheet(wb[sheet_name])
+    finally:
+        wb.close()
+
+
 def workbook_has_any_ctb_sheet(path: Path) -> bool:
     try:
         wb = load_workbook(path, read_only=True, data_only=True)
@@ -290,7 +335,7 @@ def find_optional_ctb_template_workbook(input_dir: Path) -> Path | None:
     candidates = [
         path
         for path in input_dir.glob("*.xlsx")
-        if workbook_is_ctb_template(path)
+        if workbook_is_fixed_avtc_template(path)
     ]
     if not candidates:
         return None
@@ -743,8 +788,8 @@ def _read_template_eta_vendor_by_site(template_path: Path | None) -> dict[str, s
         for row_idx in range(5, ws.max_row + 1):
             if _ctb_row_type(ws, row_idx).casefold() != "eta":
                 continue
-            supplier_site = "" if ws.cell(row_idx, 5).value is None else str(ws.cell(row_idx, 5).value).strip()
-            vendor = "" if ws.cell(row_idx, 7).value is None else str(ws.cell(row_idx, 7).value).strip()
+            supplier_site = "" if ws.cell(row_idx, AVTC_TEMPLATE_CODE_COL).value is None else str(ws.cell(row_idx, AVTC_TEMPLATE_CODE_COL).value).strip()
+            vendor = "" if ws.cell(row_idx, AVTC_TEMPLATE_VENDOR_COL).value is None else str(ws.cell(row_idx, AVTC_TEMPLATE_VENDOR_COL).value).strip()
             if supplier_site and vendor:
                 result.setdefault(_supplier_site_key(supplier_site), vendor)
         return result
@@ -931,6 +976,88 @@ def eta_schedule_for_records(
             continue
         schedules[record.key][idx] += record.quantity_due
         scheduled_eta[idx] += record.quantity_due
+    return schedules
+
+
+def _avtc_eta_type_key(value: Any) -> str:
+    return "" if value is None else str(value).strip().casefold()
+
+
+def avtc_eta_schedule_for_template_rows(
+    periods: Sequence[Period],
+    eta_rows: Sequence[tuple[int, str, str]],
+    *,
+    demand: Sequence[float] | None = None,
+    other: Sequence[float] | None = None,
+    over_shortage: float = 0.0,
+    initial_sum_cols: tuple[int, int] | None = None,
+    period_start_col: int = AVTC_TEMPLATE_FIRST_PERIOD_COL,
+) -> dict[int, list[float]]:
+    """Build the AVTC ETA schedule from the first negative Balance.
+
+    ``eta_rows`` contains ``(template_row, key, SET/SMT/JIT)`` entries.  The
+    input template's existing ETA values are intentionally not used.  The
+    first negative Balance is calculated with ETA set to zero; its absolute
+    value is placed into one period after moving backwards by the lead days
+    of the first valid ETA row in template order.  If Balance never becomes
+    negative, all ETA cells remain blank.
+
+    AVTC's fixed template normally has one active ETA row per part.  When a
+    part has multiple active ETA rows, the shortage is intentionally
+    concentrated in the first row with a valid key and type, matching the
+    requested "同一格" behavior.
+    """
+    schedules = {
+        row_idx: [0.0] * len(periods)
+        for row_idx, _key, _eta_type in eta_rows
+    }
+    if not periods or not eta_rows:
+        return schedules
+
+    demand_values = list(demand) if demand is not None else [0.0] * len(periods)
+    other_values = list(other) if other is not None else [0.0] * len(periods)
+    zero_eta = [0.0] * len(periods)
+    balance_values = _project_balance_values(
+        periods,
+        demand_values,
+        zero_eta,
+        other_values,
+        over_shortage,
+        initial_sum_cols,
+        period_start_col,
+    )
+    negative_idx = next(
+        (idx for idx, balance in enumerate(balance_values) if balance < 0),
+        None,
+    )
+    if negative_idx is None:
+        return schedules
+
+    target_row = None
+    lead_days = None
+    for row_idx, key, eta_type in eta_rows:
+        if not str(key).strip():
+            continue
+        candidate_days = AVTC_ETA_LEAD_DAYS.get(_avtc_eta_type_key(eta_type))
+        if candidate_days is None:
+            continue
+        target_row = row_idx
+        lead_days = candidate_days
+        break
+    if target_row is None or lead_days is None:
+        return schedules
+
+    shortage_quantity = abs(numeric(balance_values[negative_idx]))
+    if shortage_quantity <= 0:
+        return schedules
+    shortage_date = periods[negative_idx].start
+    if shortage_date is None:
+        return schedules
+    target_date = shortage_date - dt.timedelta(days=lead_days)
+    target_idx = period_index_for_date(periods, target_date)
+    if target_idx is None:
+        return schedules
+    schedules[target_row][target_idx] = clean_number(shortage_quantity)
     return schedules
 
 
@@ -1150,13 +1277,14 @@ def _first_balance_formula(
     demand_row: int,
     period_columns: Sequence[tuple[int, Period]],
     initial_sum_cols: tuple[int, int] | None = None,
+    over_shortage_col: int = CTB_OVER_SHORTAGE_COL,
 ) -> str:
     if initial_sum_cols is None:
         demand_ref = _period_row_range_ref(demand_row, period_columns[1:])
     else:
         demand_ref = _period_row_range_ref(demand_row, period_columns, initial_sum_cols)
     demand_expr = _sum_expression(demand_ref)
-    return f"={_cell_ref(balance_row, CTB_OVER_SHORTAGE_COL)}+{demand_expr}"
+    return f"={_cell_ref(balance_row, over_shortage_col)}+{demand_expr}"
 
 
 def _next_balance_formula(
@@ -1185,10 +1313,17 @@ def _write_balance_formulas(
     other_rows: Sequence[int],
     period_columns: Sequence[tuple[int, Period]],
     initial_sum_cols: tuple[int, int] | None = None,
+    over_shortage_col: int = CTB_OVER_SHORTAGE_COL,
 ) -> None:
     for idx, (col, _period) in enumerate(period_columns):
         if idx == 0:
-            formula = _first_balance_formula(balance_row, demand_row, period_columns, initial_sum_cols)
+            formula = _first_balance_formula(
+                balance_row,
+                demand_row,
+                period_columns,
+                initial_sum_cols,
+                over_shortage_col,
+            )
         else:
             formula = _next_balance_formula(
                 balance_row,
@@ -1205,12 +1340,13 @@ def _po_remain_formula(
     balance_row: int,
     period_columns: Sequence[tuple[int, Period]],
     po_remain_period_idx: int | None,
+    over_shortage_col: int = CTB_OVER_SHORTAGE_COL,
 ) -> str | None:
     if po_remain_period_idx is None or po_remain_period_idx >= len(period_columns):
         return None
     balance_col = period_columns[po_remain_period_idx][0]
     return (
-        f"={_cell_ref(balance_row, CTB_OVER_SHORTAGE_COL)}"
+        f"={_cell_ref(balance_row, over_shortage_col)}"
         f"-{_cell_ref(balance_row, balance_col)}"
     )
 
@@ -1228,9 +1364,10 @@ def _apply_ctb_negative_formatting(
     ws,
     balance_rows: Sequence[int],
     period_columns: Sequence[tuple[int, Period]],
+    over_shortage_col: int = CTB_OVER_SHORTAGE_COL,
 ) -> None:
     for row_idx in balance_rows:
-        _add_negative_font_rule(ws, f"{_cell_ref(row_idx, CTB_OVER_SHORTAGE_COL)}")
+        _add_negative_font_rule(ws, f"{_cell_ref(row_idx, over_shortage_col)}")
         if period_columns:
             _add_negative_font_rule(
                 ws,
@@ -1510,7 +1647,7 @@ def _copy_template_sheet(source_ws, target_ws) -> None:
         copy_column_layout(source_ws, target_ws, col, col)
     for row in range(1, source_ws.max_row + 1):
         copy_row_layout(source_ws, target_ws, row, row)
-        last_col = source_ws.max_column if row <= 4 else CTB_ROW_TYPE_COL
+        last_col = source_ws.max_column if row <= 4 else AVTC_TEMPLATE_ROW_TYPE_COL
         for col in range(1, last_col + 1):
             source = source_ws.cell(row, col)
             target = target_ws.cell(row, col)
@@ -1526,7 +1663,7 @@ def _copy_template_sheet(source_ws, target_ws) -> None:
 
 def _template_period_columns(ws) -> list[tuple[int, Period]]:
     periods: list[tuple[int, Period]] = []
-    for col in range(CTB_FIRST_PERIOD_COL, ws.max_column + 1):
+    for col in range(AVTC_TEMPLATE_FIRST_PERIOD_COL, ws.max_column + 1):
         start = _parse_date(ws.cell(4, col).value)
         if start is None:
             if periods:
@@ -1563,7 +1700,7 @@ def _cell_text(value) -> str:
 
 
 def _ctb_row_type(ws, row_idx: int) -> str:
-    return _cell_text(ws.cell(row_idx, CTB_ROW_TYPE_COL).value)
+    return _cell_text(ws.cell(row_idx, AVTC_TEMPLATE_ROW_TYPE_COL).value)
 
 
 def _is_balance_row_type(row_type: str) -> bool:
@@ -1723,23 +1860,53 @@ def _clear_tail_values(ws, row_idx: int, first_col: int) -> None:
     return
 
 
-def _write_template_part_static(ws, row_idx: int, part: CtbPart, row_type: str) -> None:
-    _write_static_cells(
-        ws,
-        row_idx,
-        part,
-        row_type,
-        preserve_columns=CTB_TEMPLATE_PRESERVED_STATIC_COLS,
-    )
+def _write_avtc_template_static(ws, row_idx: int, part: CtbPart, row_type: str) -> None:
+    """Rewrite only AVTC's calculated columns and preserve 1123 static fields."""
+    existing_model = ws.cell(row_idx, 2).value
+    _write_optional_text_cell(ws.cell(row_idx, 2), part.model or existing_model)
+    write_text_cell(ws.cell(row_idx, 3), part.part)
+    _clear_cell(ws.cell(row_idx, 4))
+    _clear_cell(ws.cell(row_idx, AVTC_TEMPLATE_OVER_SHORTAGE_COL))
+    _clear_cell(ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL))
+    _clear_cell(ws.cell(row_idx, AVTC_TEMPLATE_TOTAL_COL))
+    write_text_cell(ws.cell(row_idx, AVTC_TEMPLATE_ROW_TYPE_COL), row_type)
 
 
-def _write_template_eta_static(ws, row_idx: int, _part: CtbPart, record: OpenPoRecord | None) -> None:
+def _write_template_part_static(
+    ws,
+    row_idx: int,
+    part: CtbPart,
+    row_type: str,
+    *,
+    source_lookup_formulas: bool = True,
+) -> None:
+    _write_avtc_template_static(ws, row_idx, part, row_type)
+    if row_type.casefold().startswith("balance") and part.shortage:
+        if source_lookup_formulas:
+            _write_formula_cell(
+                ws.cell(row_idx, AVTC_TEMPLATE_OVER_SHORTAGE_COL),
+                _over_shortage_lookup_formula(row_idx),
+            )
+        else:
+            write_number_cell(
+                ws.cell(row_idx, AVTC_TEMPLATE_OVER_SHORTAGE_COL),
+                clean_number(part.shortage.over_shortage),
+            )
+
+
+def _write_template_eta_static(
+    ws,
+    row_idx: int,
+    _part: CtbPart,
+    record: OpenPoRecord | None,
+) -> None:
     if record is None:
         _clear_cell(ws.cell(row_idx, 4))
-        _clear_cell(ws.cell(row_idx, 5))
         return
-    _write_formula_cell(ws.cell(row_idx, 4), f"={_cell_ref(row_idx, 3)}&{_cell_ref(row_idx, 5)}")
-    _write_optional_text_cell(ws.cell(row_idx, 5), record.supplier_site)
+    _write_formula_cell(
+        ws.cell(row_idx, 4),
+        f"={_cell_ref(row_idx, 3)}&{_cell_ref(row_idx, AVTC_TEMPLATE_CODE_COL)}",
+    )
 
 
 def _formula_sum_col_range(formula) -> tuple[int, int] | None:
@@ -1817,14 +1984,20 @@ def _process_template_group(
     open_po_by_key: dict[str, list[OpenPoRecord]],
     *,
     balance_initial_sum_cols: tuple[int, int] | None = None,
-    default_eta_lead_days: int = ETA_LEAD_DAYS,
-    eta_lead_days_by_supplier_site: Mapping[str, int] | None = None,
-) -> dict[str, int]:
+    default_eta_lead_days: int = ETA_LEAD_DAYS,  # retained for API compatibility
+    eta_lead_days_by_supplier_site: Mapping[str, int] | None = None,  # AVTC no longer uses this
+) -> dict[str, Any]:
     first_row = group_rows[0]
     template_periods = [period for _col, period in period_columns]
     part = _template_part_for_row(ws, first_row, source_periods, parts_by_part, shortage_records)
     if part is None:
-        return {"demand_rows": 0, "eta_rows": 0, "other_rows": 0, "balance_rows": 0}
+        return {
+            "demand_rows": 0,
+            "eta_rows": 0,
+            "other_rows": 0,
+            "balance_rows": 0,
+            "eta_report_rows": [],
+        }
 
     demand_values = _values_for_template_periods(source_periods, part.demand, template_periods)
     stats = {"demand_rows": 0, "eta_rows": 0, "other_rows": 0, "balance_rows": 0}
@@ -1833,6 +2006,8 @@ def _process_template_group(
     demand_row_indices: list[int] = []
     eta_row_indices: list[int] = []
     other_row_indices: list[int] = []
+    eta_row_specs: list[tuple[int, str, str]] = []
+    eta_report_rows: list[EtaReportRow] = []
 
     initial_sum_cols = balance_initial_sum_cols
     if initial_sum_cols is None:
@@ -1843,23 +2018,27 @@ def _process_template_group(
                 )
                 break
 
-    eta_records: list[OpenPoRecord] = []
     eta_keys: dict[int, str] = {}
     for row_idx in group_rows:
         if _ctb_row_type(ws, row_idx).casefold() != "eta":
             continue
         key = normalize_part_number(ws.cell(row_idx, 4).value)
         eta_keys[row_idx] = key
-        eta_records.extend(open_po_by_key.get(key, []))
-    eta_schedules = eta_schedule_for_records(
+        eta_row_specs.append(
+            (
+                row_idx,
+                key,
+                _cell_text(ws.cell(row_idx, AVTC_TEMPLATE_TYPE_COL).value),
+            )
+        )
+    eta_schedules = avtc_eta_schedule_for_template_rows(
         template_periods,
-        eta_records,
+        eta_row_specs,
         demand=demand_values,
+        other=[0.0] * len(template_periods),
         over_shortage=part.shortage.over_shortage if part.shortage else 0.0,
         initial_sum_cols=initial_sum_cols,
         period_start_col=period_columns[0][0],
-        default_lead_days=default_eta_lead_days,
-        lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
     )
 
     for row_idx in group_rows:
@@ -1867,9 +2046,6 @@ def _process_template_group(
         if row_type.casefold() == "demand":
             demand_row_indices.append(row_idx)
             _write_template_part_static(ws, row_idx, part, row_type)
-            _clear_cell(ws.cell(row_idx, 10))
-            _clear_cell(ws.cell(row_idx, 11))
-            _clear_cell(ws.cell(row_idx, 12))
             _write_period_values(ws, row_idx, period_columns, demand_values, write_zero=True)
             _clear_tail_values(ws, row_idx, first_tail_col)
             demand_col = summary_columns.get("demand")
@@ -1884,27 +2060,33 @@ def _process_template_group(
             eta_row_indices.append(row_idx)
             key = eta_keys[row_idx]
             records = open_po_by_key.get(key, [])
-            schedule = eta_schedules.get(key, [0.0] * len(template_periods))
+            schedule = eta_schedules.get(row_idx, [0.0] * len(template_periods))
             _write_template_part_static(ws, row_idx, part, row_type)
             _write_template_eta_static(ws, row_idx, part, records[0] if records else None)
-            _write_formula_cell(ws.cell(row_idx, CTB_PO_REMAIN_COL), _open_po_lookup_formula(row_idx))
-            _write_formula_cell(ws.cell(row_idx, CTB_TOTAL_COL), _sum_period_formula(row_idx, period_columns))
+            _write_formula_cell(
+                ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL),
+                _open_po_lookup_formula(row_idx),
+            )
+            _write_formula_cell(
+                ws.cell(row_idx, AVTC_TEMPLATE_TOTAL_COL),
+                _sum_period_formula(row_idx, period_columns),
+            )
             _write_period_values(ws, row_idx, period_columns, schedule)
             _clear_tail_values(ws, row_idx, first_tail_col)
-            po_col = summary_columns.get("po")
-            if po_col:
-                po_sum_range = _formula_sum_col_range(formula_ws.cell(row_idx, po_col).value)
-                _write_formula_cell(
-                    ws.cell(row_idx, po_col),
-                    _sum_period_formula(row_idx, period_columns, po_sum_range),
+            if records or any(schedule):
+                eta_report_rows.append(
+                    EtaReportRow(
+                        model=part.model,
+                        part_no=part.part,
+                        po_remain=sum(record.quantity_due for record in records),
+                        vendor=_eta_report_vendor(part, records),
+                        eta=schedule,
+                    )
                 )
             stats["eta_rows"] += 1
         elif row_type.casefold() == "other":
             other_row_indices.append(row_idx)
             _write_template_part_static(ws, row_idx, part, row_type)
-            _clear_cell(ws.cell(row_idx, 10))
-            _clear_cell(ws.cell(row_idx, 11))
-            _clear_cell(ws.cell(row_idx, 12))
             _write_period_values(ws, row_idx, period_columns, [0.0] * len(template_periods))
             _clear_tail_values(ws, row_idx, first_tail_col)
             stats["other_rows"] += 1
@@ -1918,16 +2100,25 @@ def _process_template_group(
         _write_template_part_static(ws, row_idx, part, row_type)
         po_remain_idx = po_remain_period_idx
         if po_remain_idx is None:
-            po_remain_ref_col = _formula_negative_ref_col(formula_ws.cell(row_idx, 11).value)
+            po_remain_ref_col = _formula_negative_ref_col(
+                formula_ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL).value
+            )
             po_remain_idx = _period_index_for_column(period_columns, po_remain_ref_col)
-        po_remain_formula = _po_remain_formula(row_idx, period_columns, po_remain_idx)
+        po_remain_formula = _po_remain_formula(
+            row_idx,
+            period_columns,
+            po_remain_idx,
+            over_shortage_col=AVTC_TEMPLATE_OVER_SHORTAGE_COL,
+        )
         if part.shortage is not None and po_remain_formula is not None:
-            _write_formula_cell(ws.cell(row_idx, CTB_PO_REMAIN_COL), po_remain_formula)
+            _write_formula_cell(ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL), po_remain_formula)
         elif part.shortage is not None:
-            write_number_cell(ws.cell(row_idx, 11), clean_number(part.shortage.po_remain))
+            write_number_cell(
+                ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL),
+                clean_number(part.shortage.po_remain),
+            )
         else:
-            _clear_cell(ws.cell(row_idx, 11))
-        _clear_cell(ws.cell(row_idx, 12))
+            _clear_cell(ws.cell(row_idx, AVTC_TEMPLATE_PO_REMAIN_COL))
         _write_balance_formulas(
             ws,
             row_idx,
@@ -1936,10 +2127,12 @@ def _process_template_group(
             other_row_indices,
             period_columns,
             initial_sum_cols,
+            over_shortage_col=AVTC_TEMPLATE_OVER_SHORTAGE_COL,
         )
         _clear_tail_values(ws, row_idx, first_tail_col)
         stats["balance_rows"] += 1
 
+    stats["eta_report_rows"] = eta_report_rows
     return stats
 
 
@@ -1984,6 +2177,7 @@ def write_ctb_from_template(
         row_idx = 5
         demand_rows = eta_rows = other_rows = balance_rows = 0
         template_parts = set()
+        eta_report_rows: list[EtaReportRow] = []
         while row_idx <= ws.max_row:
             row_type = _ctb_row_type(ws, row_idx)
             if row_type.casefold() != "demand":
@@ -2015,13 +2209,19 @@ def write_ctb_from_template(
             eta_rows += stats["eta_rows"]
             other_rows += stats["other_rows"]
             balance_rows += stats["balance_rows"]
+            eta_report_rows.extend(stats.get("eta_report_rows", []))
 
         balance_row_indices = [
             row
             for row in range(5, ws.max_row + 1)
             if _is_balance_row_type(_ctb_row_type(ws, row))
         ]
-        _apply_ctb_negative_formatting(ws, balance_row_indices, period_columns)
+        _apply_ctb_negative_formatting(
+            ws,
+            balance_row_indices,
+            period_columns,
+            over_shortage_col=AVTC_TEMPLATE_OVER_SHORTAGE_COL,
+        )
         set_filter_to_used_range(ws, ws.max_column, ws.max_row)
         return {
             "mode": "template",
@@ -2035,6 +2235,7 @@ def write_ctb_from_template(
             "template_source": template_path,
             "template_sheet": template_name,
             "eta_periods": tuple(period for _col, period in period_columns),
+            "eta_report_rows": eta_report_rows,
         }
     finally:
         template_wb.close()
@@ -2055,51 +2256,34 @@ def generate_ctb(
     eta_lead_days_by_supplier_site: Mapping[str, int] | None = None,
     eta_progress_callback: Callable[[], None] | None = None,
 ) -> dict:
+    if template_path is None or not workbook_is_fixed_avtc_template(template_path):
+        raise SystemExit(
+            "AVTC CTB 必須提供固定 1123 CTB 版型（檔名需含 CTB，且 E 欄含 SET/SMT/JIT、"
+            "G 欄為 MOQ、P 欄為 ETA 目標、Q 欄起為日期期間）。"
+        )
     periods, demand_by_parent = read_dps_pp(dps_pp_path)
     bom_rows = read_bom_rows(bom_path, periods, demand_by_parent)
     shortage = read_over_shortage(over_shortage_path)
     open_po = read_open_po(open_po_path)
     parts_by_part, part_order = build_part_map(periods, bom_rows, shortage, open_po)
-    valid_template_path = (
-        template_path
-        if template_path is not None and workbook_is_ctb_template(template_path)
-        else None
-    )
+    valid_template_path = template_path
     assign_open_po_vendors(open_po, parts_by_part, _read_template_eta_vendor_by_site(valid_template_path))
     parts = filter_ctb_parts(parts_by_part, part_order)
 
     wb = Workbook()
-    eta_periods: Sequence[Period] = periods
-    eta_demand_by_part: dict[str, list[float]] | None = None
-    if valid_template_path is not None:
-        stats = write_ctb_from_template(
-            wb,
-            valid_template_path,
-            periods,
-            parts_by_part,
-            shortage,
-            open_po,
-            dps_cutoff_end=dps_cutoff_end,
-            default_eta_lead_days=default_eta_lead_days,
-            eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
-        )
-        eta_periods = stats.pop("eta_periods", periods)
-        eta_demand_by_part = {
-            part.part: _values_for_template_periods(periods, part.demand, eta_periods)
-            for part in parts
-        }
-    else:
-        stats = {
-            "mode": "generated",
-            **write_ctb_sheet(
-                wb,
-                periods,
-                parts,
-                dps_cutoff_end=dps_cutoff_end,
-                default_eta_lead_days=default_eta_lead_days,
-                eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
-            ),
-        }
+    stats = write_ctb_from_template(
+        wb,
+        valid_template_path,
+        periods,
+        parts_by_part,
+        shortage,
+        open_po,
+        dps_cutoff_end=dps_cutoff_end,
+        default_eta_lead_days=default_eta_lead_days,
+        eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
+    )
+    eta_periods = stats.pop("eta_periods", periods)
+    template_eta_rows = stats.pop("eta_report_rows", [])
     copy_dps_pp_sheet(wb, dps_pp_path)
     write_auxiliary_sheets(wb, periods, bom_rows, shortage, open_po)
 
@@ -2107,21 +2291,7 @@ def generate_ctb(
     if eta_output_path is not None:
         if eta_progress_callback is not None:
             eta_progress_callback()
-        eta_period_columns = [
-            (CTB_FIRST_PERIOD_COL + index, period)
-            for index, period in enumerate(eta_periods)
-        ]
-        eta_initial_sum_cols = _initial_sum_cols_for_cutoff(eta_period_columns, dps_cutoff_end)
-        eta_rows = build_eta_report_rows(
-            eta_periods,
-            parts,
-            demand_by_part=eta_demand_by_part,
-            initial_sum_cols=eta_initial_sum_cols,
-            period_start_col=CTB_FIRST_PERIOD_COL,
-            default_eta_lead_days=default_eta_lead_days,
-            eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
-        )
-        eta_info = write_eta_report(eta_output_path, eta_periods, eta_rows)
+        eta_info = write_eta_report(eta_output_path, eta_periods, template_eta_rows)
 
     _enable_formula_recalculation(wb)
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -49,14 +49,18 @@
 2. AVTC 使用 `BOM1` 把 `DPS+PP` 的成品需求依 `USE` 展開成子件需求；RAKEN 則由 `DPS+PP` 成品料號對到參考檔 `demand` 的 `FG PN`，再用 `PART_NO` 建立料號；若有 CTB sheet 會用 CTB F 欄用量與展開關係，沒有 CTB sheet 則用 demand 的 `特别用量`。
 3. `over shortage` 用來取得 shortage 起始值；來源 sheet 必須有 `Part No` 與 `OVER SHORTAGE` / `Over Shortage` 欄，程式會直接使用該欄作為 CTB 的 `OVER SHORTAGE` / balance 起始值。RAKEN 來源為 `shortage.xlsx`。
 4. AVTC `open po` 用 `Item` 或 `Part No.` 與 `Supplier Site` 或 `Trading Vendor` 對應料號與 Supplier site，
-   讀取 `Quantity Due` 或 `Qty UnRCV`、`Need By Date`，並可用 `Supplier` 或 `Shipping Site Code`
-   帶出 ETA 設定視窗的 Supplier 欄位，產出 ETA / PO Remain 列。
+   讀取 `Quantity Due` 或 `Qty UnRCV`、`Need By Date`，產出 ETA / PO Remain 列；Supplier site 只用於
+   對應資料與追溯，不再用來決定 AVTC 的提前天數。
 5. RAKEN `PO` 用 `行标签` 對應料號與 `Quantity Due`；Supplier site 會由 `ERP Price` 的 `Vendor Site` 帶入，Supplier 會由 `Vendor` 帶入。
-6. AVTC CTB 的 D 欄 key 由 C 欄 `Part No` + E 欄 `Code` 組成；E 欄 `Code` 來自 `open po` 的 `Supplier Site`。
-7. ETA 會逐筆模擬 Balance，將每筆 `Quantity Due` 放到加入前第一個負值期間依 Supplier Site 設定的天數往前推算所對應的期間；未個別設定時預設往前 15 個日曆日。AVTC 若整個期間沒有負值，才使用該筆 `Need By Date`。若人工曾調整 ETA 日期，自動產出日期可能與人工版不同。
+6. AVTC 固定使用 1123 CTB 版型：E 欄為 `SET` / `SMT` / `JIT`，G 欄為 `MOQ`，H 欄為 Code / Supplier site，P 欄為 row type，Q 欄起為期間。
+   D 欄 key 由 C 欄 `Part No` + H 欄 Code 組成；H 欄 Code 來自 `open po` 的 `Supplier Site`。
+7. AVTC ETA 先將所有 ETA 視為空白計算 Balance。若整個期間沒有負數，ETA 全部留白；若有負數，從第一個負 Balance 期間回推，
+   依 E 欄類型使用 SET=14、SMT=28、JIT=7 個日曆日，並將該負值的絕對值集中填入同一個 ETA 儲存格。ETA 數量不再依 PO `Quantity Due` 計算，
+   `MOQ` 暫時只保留版型內容、不參與計算。
 8. Balance row 會寫入 Excel 公式：第一期沿用既有起算邏輯，後續期間為上一期 Balance + 上一期 ETA - 本期 Demand - 本期 other；使用者開啟檔案後修改 ETA / other 數字，後續 Balance 會由 Excel 連動重算。
 9. 若 CTB 版型以週欄表示一整週，cutoff 日期會對應到涵蓋該日期的週欄；例如 `WK41` 的 `10/3-10/9` 會涵蓋 `2026-10-09`，不要求欄位日期必須等於週末日期。
-10. AVTC 若同一客戶資料夾內另有檔名含 `CTB`、且 sheet 名稱含 `CTB` 的原始 CTB 模版，程式會沿用該 sheet 的表頭、日期欄、列順序與格式作為版型；A:M 資料列會依自動化規則重建，但 A/F/G 會保留模版同列內容。若沒有符合條件的原始 CTB 模版，仍會使用程式新建版面輸出。
+10. AVTC 必須提供檔名含 `CTB`、且符合固定 1123 欄位的原始 CTB 版型；程式會沿用該 sheet 的表頭、日期欄、列順序與格式，
+    保留 E/F/G/H/J/K/L 等版型欄位，重算 M/N/O、P 與 Q 起的計算內容。若沒有固定版型，AVTC CTB 會略過並在 log 顯示原因。
 11. CTB 主表的 `OVER SHORTAGE` 與 Balance 期間欄、輔助頁 `over shortage` 的 `Over Shortage` 欄若為負數，會以紅色字體顯示。
 
 ### ETA
@@ -75,7 +79,7 @@ buyer-reports/
 ├── build_exe.bat               # Windows 打包腳本（產生 exe）
 ├── generate_buyer_reports.py   # 入口檔
 ├── buyer_reports.ini           # sheet / 欄位偵測關鍵字設定
-├── AVTC_ctb_eta_days.ini       # AVTC CTB ETA Supplier Site 提前天數
+├── AVTC_ctb_eta_days.ini       # 舊版 AVTC 設定，現行 AVTC 不再讀取
 ├── Raken_ctb_eta_days.ini      # RAKEN CTB ETA Supplier Site 提前天數
 ├── buyer_reports/              # 主程式模組
 │   ├── common.py               # 共用工具、log、Excel helper、Windows exe 判斷
@@ -138,7 +142,7 @@ RAKEN DPS 會把所有格式正確的 DPS 檔合併，格式不符的檔案會�
 每次執行都會在本次處理的客戶輸出資料夾寫入 `log`，例如
 `output/RAKEN/log`，方便回查成功訊息或錯誤原因。
 同一客戶同時有可用 DPS 與 PP 時，還會額外產出 `DPS+PP.xlsx`。
-AVTC 若同一客戶資料夾也有 `BOM1`、`open po`、`over shortage` 工作表，會再產出 `CTB.xlsx` 與 `ETA.xlsx`。
+AVTC 若同一客戶資料夾也有 `BOM1`、`open po`、`over shortage` 工作表及固定 1123 CTB 版型，會再產出 `CTB.xlsx` 與 `ETA.xlsx`。
 RAKEN 若有含 `demand` / `PO` 的參考檔與 `shortage.xlsx`，會依 RAKEN 專用規則再產出 `CTB.xlsx` 與 `ETA.xlsx`；參考檔沒有 CTB sheet 時，會新建只有固定欄位標題的 CTB 版型。
 若完全沒有該客戶所需的 CTB 來源，程式只會產出 DPS / PP / DPS+PP，不會嘗試產 CTB；若只有部分 CTB 來源，CTB 會略過並在 log 中顯示原因。
 
@@ -207,15 +211,14 @@ Windows 使用者只要修改 exe 同層的 `buyer_reports.ini` 即可，不需�
 `dps_pp_late_dps_mode = merge_to_cutoff` 代表 DPS 截止日之後的數字併入 DPS 最後一天；
 `drop` 代表截止日之後的 DPS 不納入 `DPS+PP`，由 PP 接續週接手。
 
-## CTB ETA Supplier Site 設定
+## RAKEN CTB ETA Supplier Site 設定
 
-命令列或 Windows exe 執行時，若本次有可產出的 CTB，程式會依客戶讀取並更新各自的 ETA 設定檔：
-AVTC 使用 `AVTC_ctb_eta_days.ini`，RAKEN 使用 `Raken_ctb_eta_days.ini`。這些檔案與
-`buyer_reports.ini` 分開，會保留到下次執行，不需要每次重新輸入。若只有舊版
-`ctb_eta_days.ini`，AVTC 會先用它建立新的 `AVTC_ctb_eta_days.ini`。
+命令列或 Windows exe 執行時，現行只有 RAKEN CTB 會讀取並更新 ETA 設定檔
+`Raken_ctb_eta_days.ini`。AVTC 的舊檔 `AVTC_ctb_eta_days.ini` 仍可保留作為歷史資料，
+但現行 AVTC 不讀取、不更新，也不顯示 Supplier site ETA 設定視窗。
 
-AVTC 會從 `open po` 的 `Supplier Site` 或 `Trading Vendor` 偵測 Supplier site，並用
-`Supplier` 或 `Shipping Site Code` 帶出 Supplier。RAKEN 會從參考檔的 `PO` sheet 讀取料號與
+AVTC 仍會從 `open po` 的 `Supplier Site` 或 `Trading Vendor` 取得 Code 作為資料對應；提前天數改由
+CTB E 欄的 `SET` / `SMT` / `JIT` 決定。RAKEN 會從參考檔的 `PO` sheet 讀取料號與
 `Quantity Due`，再用 `ERP Price` 的 `Part No.` 對回 `Vendor Site` 作為 Supplier site、
 `Vendor` 作為 Supplier。
 
@@ -248,7 +251,7 @@ SITE_B = 重要料號
 SITE_C =
 ```
 
-`default_lead_days` 是未個別設定 Supplier site 時的預設提前天數；`[supplier_site]` 內可直接修改
+`default_lead_days` 是 RAKEN 未個別設定 Supplier site 時的預設提前天數；`[supplier_site]` 內可直接修改
 各 Supplier site 的提前天數，允許填 `0`。第一次偵測到的 Supplier site 會先放在
 `[supplier_site_new]`，並以預設值計算。執行時按 Enter 後，程式會詢問是否開啟設定檔；
 命令列回答 `Y` 時，若有新 Supplier site 會先跳出警告視窗，再使用作業系統預設文字編輯器開啟檔案；
@@ -272,8 +275,8 @@ Windows ETA 設定視窗提供 Supplier site、Supplier 與備註三個搜尋欄
 
 程式會直接使用作業系統預設的文字檔案應用程式開啟設定檔；檔案開啟後，程式會等待你
 編輯並關閉檔案，再按 Enter 繼續讀取設定。
-設定檔內但本次沒有出現在來源 PO 的已確認 Supplier site，也會列在 Windows ETA 設定視窗中，
-仍可修改。AVTC 與 RAKEN 使用不同 ETA 設定檔；即使 Supplier site 文字相同，提前天數也不會跨客戶共用。
+設定檔內但本次沒有出現在來源 PO 的已確認 Supplier site，也會列在 RAKEN Windows ETA 設定視窗中，
+仍可修改。現行 AVTC 不使用 Supplier site 設定檔。
 
 ## Windows 執行檔
 
@@ -284,7 +287,7 @@ BuyerReports/
 ├── BuyerReports.exe
 ├── _internal/
 ├── buyer_reports.ini
-├── AVTC_ctb_eta_days.ini       # 可選；AVTC CTB ETA 設定
+├── AVTC_ctb_eta_days.ini       # 舊版檔案，可保留但現行 AVTC 不使用
 ├── Raken_ctb_eta_days.ini      # 可選；RAKEN CTB ETA 設定
 ├── input/
 │   ├── AVTC/
@@ -299,14 +302,13 @@ BuyerReports/
 再雙擊 `BuyerReports.exe`。程式會先讓使用者選擇 `AVTC`、`RAKEN` 或「全部執行」；
 選擇的客戶才會在本次產出報表。選擇 RAKEN 或全部執行時，若適用，會先出現 RAKEN 週次選擇視窗。
 若 DPS 與 PP 來源都可用，也會產出 `DPS+PP.xlsx`。
-AVTC 若該客戶資料夾內另有 `BOM1`、`open po`、`over shortage` 工作表，也會產出 `CTB.xlsx`。
+AVTC 若該客戶資料夾內另有 `BOM1`、`open po`、`over shortage` 工作表及固定 1123 CTB 版型，也會產出 `CTB.xlsx`。
 RAKEN 則使用該資料夾內所有 DPS、PP、參考檔與 `shortage.xlsx` 的專用輸入規則，
 其中參考檔檔名不限，但需同時含 `demand`、`PO` 工作表，`CTB` sheet 可選。
-產出的 `CTB.xlsx` 只包含 `CTB` 工作表；有 CTB sheet 時會沿用欄位、日期區與列格式，
-沒有 CTB sheet 時會新建固定欄位標題版型。
-接著若選定客戶有 CTB 來源，會依客戶顯示 CTB ETA Supplier site 設定視窗。已確認 Supplier site
+產出的 AVTC `CTB.xlsx` 沿用固定 1123 CTB sheet 的欄位、日期區與列格式；沒有固定版型時不產出 AVTC CTB。
+AVTC 不顯示 Supplier site ETA 設定視窗；ETA 提前天數由 CTB E 欄類型決定。RAKEN 若選定客戶有 CTB 來源，會依客戶顯示 CTB ETA Supplier site 設定視窗。已確認 Supplier site
 與新偵測 Supplier site 都可以選取並修改提前天數；表格會顯示 Supplier，備註欄可雙擊編輯，
-也可用 Supplier site、Supplier、備註三個搜尋欄篩選。
+也可用 Supplier site、Supplier、備註三個搜尋欄篩選；此設定流程只適用 RAKEN。
 「全部套用預設值」會先要求確認，確認後才將目前清單全部設為預設值，預設為 15 天。
 尚未完成設定的新偵測 Supplier site 會只在狀態欄以紅底標示，完成套用後恢復一般底色。按「確定並開始執行」後才會繼續產出。
 exe 會以自身所在資料夾為根目錄，因此整包資料夾可搬到其他位置使用；
@@ -422,7 +424,7 @@ AVTC 的 `CTB.xlsx` 依同一客戶資料夾內的通用來源 sheet 產出；RA
 | AVTC BOM1 | 來源檔需有 `BOM1` sheet，且表頭需有 `Child P/N`、`USE`；程式用 Child P/N 前一欄作為成品料號欄，並讀取 `vendor` / `vender` |
 | AVTC open po | 來源檔需有 `open po` sheet，且表頭需有 `Item` 或 `Part No.`、`Quantity Due` 或 `Qty UnRCV`；`料号+厂商`、`Supplier Site` 或 `Trading Vendor`、`Supplier` 或 `Shipping Site Code`、`Need By Date` 會一併使用 |
 | AVTC over shortage | 來源檔需有 `over shortage` sheet，且表頭需有 `Part No` 與 `OVER SHORTAGE` / `Over Shortage`；程式會直接用 `OVER SHORTAGE` 作為 balance 起始值，並將 `Po Remain`、`HLD`、`BOR MM`、`Overshortage1` 等存在的欄位寫入輔助頁供追溯 |
-| AVTC 原始 CTB | 可選。需檔名含 `CTB` 且 sheet 名稱含 `CTB`，輸出會套用它的表頭、日期欄、列順序與格式；若日期欄以週起始日表示整週，cutoff 會對應到涵蓋該日期的週欄；A:M 資料列仍依下方欄位規則重建，但 A/F/G 會保留模版同列內容 |
+| AVTC 原始 CTB | 必要。需檔名含 `CTB` 且符合固定 1123 版型（E=SET/SMT/JIT、G=MOQ、P=row type、Q 起為日期期間）；輸出會套用表頭、日期欄、列順序與格式；若日期欄以週起始日表示整週，cutoff 會對應到涵蓋該日期的週欄 |
 | RAKEN 參考檔 | 檔名不限，需為 `.xlsx` 且同時有 `demand`、`PO`；`CTB` sheet 可選。若多份符合會取修改時間最新者。有 CTB sheet 時沿用其版型並補 A/C/E/F/I；沒有 CTB sheet 時新建固定欄位標題版型 |
 | RAKEN demand 對應 | 使用 `demand` 的 `FG PN`、`PART_NO`、`Model`、`VENDOR`；沒有 CTB sheet 時也使用 `特别用量` 作為 F 欄與需求展開用量 |
 | RAKEN BOM | 先從本次 `DPS+PP` 有需求的成品料號對應 demand `FG PN`，再取該列 `PART_NO`。有 CTB sheet 時，若 `PART_NO` 是 CTB 複合群組，會依 CTB F 欄展開成實際子件；沒有 CTB sheet 時直接使用 demand `PART_NO` |
@@ -432,25 +434,27 @@ AVTC 的 `CTB.xlsx` 依同一客戶資料夾內的通用來源 sheet 產出；RA
 | RAKEN ERP Price | 使用參考檔 `ERP Price` 的 `Part No.`、`Price`、`Vendor`、`Vendor Site`；`Vendor Site` 對應 Supplier site，`Vendor` 對應 Supplier。同料號多筆時沿用第一筆，維持與 Excel VLOOKUP 類似的 first match 行為 |
 | RAKEN over shortage | 使用 `shortage.xlsx` 的 `over shortage`，讀取 `Part No`、`Po Remain`、`Over Shortage`；只補到 DPS+PP→demand 展開出的實際料號 |
 | Demand | AVTC 為 `DPS+PP` 成品需求 × `BOM1` USE；RAKEN 有 CTB sheet 時為 `DPS+PP` 成品需求 × CTB F 欄用量，沒有 CTB sheet 時為 `DPS+PP` 成品需求 × demand `特别用量`，再依料號彙總 |
-| ETA | 依 PO 的 `Quantity Due` 逐筆模擬 Balance；每筆 PO 放在加入前第一個負值期間依 Supplier Site 往前設定的日曆日所對應的期間，未個別設定時預設 15 天。若整個期間沒有負值，則 fallback 至該筆 `Need By Date` |
+| AVTC ETA | 先以 ETA 全空計算 Balance；沒有負值則全部留白，有負值則從第一個負值依 E 欄 SET/SMT/JIT 回推 14/28/7 個日曆日，將負值絕對值集中到同一 ETA 儲存格；不參考 PO 數量或 MOQ |
+| RAKEN ETA | 依 PO 的 `Quantity Due` 逐筆模擬 Balance；每筆 PO 放在加入前第一個負值期間依 Supplier Site 往前設定的日曆日所對應的期間，未個別設定時預設 15 天。若整個期間沒有負值，則 fallback 至該筆 `Need By Date` |
 | Balance | 使用 `Over Shortage` 作為 balance 起始值，Balance row 輸出為 Excel 公式，會隨 ETA / other 修改連動重算；RAKEN 的數值會直接寫入 CTB，避免引用未輸出的輔助工作表 |
 
-AVTC CTB A:M 欄位目前依下列規則輸出：
+AVTC CTB A:O 欄位目前依下列規則輸出：
 
 | 欄位 | 規則 |
 |---|---|
 | A Category | 有符合條件的 CTB 模版時，保留模版同列內容；沒有模版時，資料列空白 |
 | B model | 由同一個 `BOM1` child part 的 `Model + USE` 組成，例如 `32C*1/32J*1`；找不到來源則空白 |
 | C Part No | CTB row 的主料號 / 子件料號 |
-| D key | ETA row 使用公式 `C + E`，用來對 `open po` 的 A 欄 key |
-| E Code | ETA row 取 `open po` 的 `Supplier Site`；找不到來源則空白 |
-| F vendor | 有符合條件的 CTB 模版時，保留模版同列內容；沒有模版時，使用 `BOM1` 的 `vendor` / `vender` 彙總。若來源 vendor 欄是公式，會使用 Excel 檔內已保存的顯示值；找不到來源則空白 |
-| G Vendor | 有符合條件的 CTB 模版時，保留模版同列內容；沒有模版時，只在 ETA row 填入該 supplier site 的報表 vendor，優先使用 `BOM1` vendor，BOM1 找不到、空白或 `#N/A` 時才留空 |
-| H / I | 保留欄位與 title，資料列空白 |
-| J OVER SHORTAGE | Balance row 用 `SUMIF` 從 `over shortage` sheet 的 `OVER SHORTAGE` / `Over Shortage` 欄查回 |
-| K PO Remain | ETA row 用 `SUMIF` 加總同 key 的 `open po` Quantity Due；Balance row 使用公式 `J OVER SHORTAGE - by-day 最後一天的 Balance`，偵測不到 by-day 最後一天時才 fallback 到來源值 |
-| L total | ETA row 使用公式加總該 row 的 ETA 日期區數量；其他 row 依目前計算邏輯留空或重算 |
-| M ETA目標 | 保留 row type，例如 `Demand` / `ETA` / `other` / `Balance1` |
+| D key | ETA row 使用公式 `C + H`，用來對 `open po` 的 A 欄 key |
+| E SET/SMT/JIT | 保留版型的提前天數類型；SET=14、SMT=28、JIT=7 |
+| F LT | 保留版型內容，目前不作 ETA 計算 |
+| G MOQ | 保留版型內容，目前不作 ETA 計算 |
+| H Code | ETA row 取 `open po` 的 `Supplier Site`；找不到來源則保留版型值或空白 |
+| I / J / K / L | 保留版型內容；J/K/L 不用來決定 AVTC ETA 提前天數 |
+| M OVER SHORTAGE | Balance row 用 `SUMIF` 從 `over shortage` sheet 的 `OVER SHORTAGE` / `Over Shortage` 欄查回 |
+| N PO Remain | ETA row 用 `SUMIF` 加總同 key 的 `open po` Quantity Due；Balance row 使用公式 `M OVER SHORTAGE - by-day 最後一天的 Balance` |
+| O total | ETA row 使用公式加總該 row 的 ETA 日期區數量 |
+| P ETA目標 | 保留 row type，例如 `Demand` / `ETA` / `other` / `Balance1` |
 
 RAKEN CTB 有 CTB sheet 時會沿用光學 CTB 版型；沒有 CTB sheet 時會新建固定欄位標題版型。A:J 與期間欄規則如下：
 

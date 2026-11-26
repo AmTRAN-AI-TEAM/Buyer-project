@@ -43,6 +43,7 @@ from .common import (
 )
 from .compare import compare
 from .ctb import (
+    AVTC_ETA_LEAD_DAYS,
     CTB_OUTPUT_NAME,
     find_optional_ctb_template_workbook,
     find_workbook_with_sheet,
@@ -432,6 +433,8 @@ def _collect_ctb_supplier_sites(args, contexts: Sequence[RunContext]) -> tuple[t
     detected: dict[str, str] = {}
     suppliers_by_site: dict[str, list[str]] = {}
     for context in contexts:
+        if context.name.casefold() == "avtc":
+            continue
         if not _ctb_task_enabled_for_context(args, context):
             continue
         title = f"{context.label} CTB"
@@ -1600,6 +1603,7 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
         context
         for context in contexts
         if _ctb_task_enabled_for_context(args, context)
+        and context.name.casefold() != "avtc"
     ]
     if not ctb_contexts:
         return
@@ -2357,10 +2361,19 @@ def run_ctb_report(
                 "CTB 找不到本次 DPS+PP 的 cutoff 日期，"
                 "為避免套用錯誤 Balance 規則已停止產出"
             )
-        eta_settings = _ctb_eta_settings_for_context(args, context)
-        eta_default_days = eta_settings["default_lead_days"]
-        eta_lead_days_by_site = eta_settings["lead_days_by_supplier_site"]
-        eta_config_path = eta_settings["path"]
+        is_raken = context.name.casefold() == "raken"
+        if is_raken:
+            eta_settings = _ctb_eta_settings_for_context(args, context)
+            eta_default_days = eta_settings["default_lead_days"]
+            eta_lead_days_by_site = eta_settings["lead_days_by_supplier_site"]
+            eta_config_path = eta_settings["path"]
+        else:
+            # AVTC now reads the lead-time category from CTB column E.  Keep
+            # the old arguments available for the shared API, but do not load
+            # or apply Supplier-site ETA settings for this customer.
+            eta_default_days = DEFAULT_CTB_ETA_LEAD_DAYS
+            eta_lead_days_by_site = {}
+            eta_config_path = None
 
         if context.name.casefold() == "raken":
             reference_path = find_raken_reference_workbook(context.input_dir)
@@ -2485,10 +2498,12 @@ def run_ctb_report(
         if info.get("template_source") is not None:
             log(
                 f"  CTB 版型來源    ：{info['template_source'].name}"
-                f"（工作表 {info.get('template_sheet', 'CTB')}；沿用 A/F/G、列結構與格式，數值重算）"
+                f"（工作表 {info.get('template_sheet', 'CTB')}；固定 1123 版型，保留版型欄位/格式，數值重算）"
             )
         else:
-            log("  CTB 版型來源    ：未提供，使用程式新建版面")
+            # generate_ctb rejects this case; keep this branch defensive for
+            # callers that inspect the log before the generator raises.
+            log("  CTB 版型來源    ：未提供固定 1123 版型")
         log(
             f"  輸入資料        ：BOM {info['bom_rows']} 列，"
             f"over shortage {info['over_shortage_rows']} 列，"
@@ -2513,15 +2528,28 @@ def run_ctb_report(
             f"期間 {info['periods']} 欄"
             f"{template_rows_text}"
         )
-        log(
-            f"  ETA 日期規則    ：逐筆模擬 Balance，第一個負值期間依 Supplier site 往前"
-            f" {eta_default_days} 個日曆日（未覆寫時）；"
-            "若無負值則 fallback 至 open po Need By Date"
-        )
-        log(
-            f"  ETA Supplier site 覆寫：{len(eta_lead_days_by_site)} 項，"
-            f"設定檔 {eta_config_path}"
-        )
+        if is_raken:
+            log(
+                f"  ETA 日期規則    ：逐筆模擬 Balance，第一個負值期間依 Supplier site 往前"
+                f" {eta_default_days} 個日曆日（未覆寫時）"
+            )
+            log(
+                f"  ETA Supplier site 覆寫：{len(eta_lead_days_by_site)} 項，"
+                f"設定檔 {eta_config_path}"
+            )
+        else:
+            log(
+                "  ETA 日期規則    ：先以 ETA 全部為空計算 Balance；從第一個負值期間"
+                "依 E 欄類型往前回推，無負值則全部留白"
+            )
+            log(
+                "  ETA 提前天數    ："
+                f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
+                f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
+                f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
+                "ETA 數量填入第一個負 Balance 的絕對值並集中於同一格"
+            )
+            log("  MOQ             ：保留 CTB 版型內容，目前不參與 ETA 計算")
         log(f"  產出檔          ：{out_path}")
         if info.get("eta_output"):
             log(

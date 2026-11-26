@@ -6,9 +6,10 @@
 
 用法::
 
-    python generate_buyer_reports.py                     # 自動抓 input/ 下的檔案
-    python generate_buyer_reports.py --compare           # 額外與人工整理版逐格對帳
-    python generate_buyer_reports.py --dps A.xlsx --pp B.xlsx --out-dir /tmp/out
+    cd ~/buyer-reports
+    source .venv/bin/activate
+    python -m pip install -r requirements.txt
+    python generate_buyer_reports.py --customer AVTC
 
 詳見 README.md。
 """
