@@ -15,7 +15,6 @@ import posixpath
 import re
 from collections import defaultdict
 from copy import copy
-from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -59,6 +58,13 @@ from .ctb import (
     workbook_has_sheet,
 )
 from .eta import write_eta_report
+from .raken_components.models import (
+    RakenAllocation,
+    RakenChildSpec,
+    RakenDemandEntry,
+    RakenDetail,
+    RakenGroup,
+)
 
 
 RAKEN_DEMAND_SHEET = "demand"
@@ -87,65 +93,6 @@ NON_MATERIAL_LABELS = (
     "客供料",
     "已用在单独36阶",
 )
-
-
-@dataclass(frozen=True)
-class RakenGroup:
-    source_row: int
-    part: str
-    model: str
-    remark: str
-    use_value: Any
-    org: str
-    control_pn: str
-    moq: str
-    allocation: Any = None
-
-
-@dataclass(frozen=True)
-class RakenDetail:
-    source_row: int
-    part: str
-    use: float
-    model: str
-    remark: str
-    org: str
-    control_pn: str
-    moq: str
-    allocation: Any = None
-    use_value: Any = None
-
-
-@dataclass(frozen=True)
-class RakenAllocation:
-    source_row: int
-    part: str
-    allocation: Any
-
-
-@dataclass(frozen=True)
-class RakenChildSpec:
-    part: str
-    use: float
-    source_row: int
-    model: str
-    remark: str
-    org: str
-    control_pn: str
-    moq: str
-    allocation: Any = None
-    use_value: Any = None
-
-
-@dataclass(frozen=True)
-class RakenDemandEntry:
-    source_row: int
-    parent: str
-    part: str
-    model: str
-    vendor: str
-    use_value: Any = None
-    use: float | None = None
 
 
 def _part_key(value: Any) -> str:

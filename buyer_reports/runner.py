@@ -10,7 +10,6 @@ import subprocess
 import sys
 import traceback
 import unicodedata
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -72,25 +71,17 @@ from .raken_adapter import (
     has_raken_ctb_input_candidates,
     read_raken_open_po,
 )
-
-
-@dataclass(frozen=True)
-class RunContext:
-    name: str
-    input_dir: Path
-    out_dir: Path
-    dps_mode: str
-    pp_mode: str
-    dps_pp_dps_weeks_ahead: int
-    dps_pp_dps_weeks_source: str
-    dps_pp_late_dps_mode: str
-    dps_drop_zero_total_rows: bool
-    dps_trim_trailing_zero_dates: bool
-    legacy: bool = False
-
-    @property
-    def label(self) -> str:
-        return self.name if self.name else "預設"
+from .report_logging import (
+    log_dropped_zero_dps_rows,
+    log_merged_dps_info,
+    log_path_label,
+    log_single_dps_info,
+    log_trimmed_trailing_zero_dates,
+    resolve_dps_tail_cutoff,
+    resolve_dps_tail_cutoff_for_paths,
+)
+from .runner_components.cli import build_parser, parse_customer_arg
+from .runner_components.models import RunContext
 
 
 def late_dps_mode_label(mode: str) -> str:
@@ -129,78 +120,6 @@ def find_input_candidates(
 
 def find_input(input_dir: Path, patterns: Sequence[str], kind: str) -> Path:
     return find_input_candidates(input_dir, patterns, kind)[0]
-
-
-def parse_customer_arg(value: str) -> str:
-    """Normalize the CLI customer selector while accepting upper-case input."""
-    customer = value.strip().casefold()
-    if customer not in {"avtc", "raken"}:
-        raise argparse.ArgumentTypeError("--customer 只能是 AVTC 或 RAKEN")
-    return customer
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
-def build_parser(project_root: Path) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="由 DPS / PP / CTB 原始資料生成買方報表（數值一律以原始檔為準）。",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument("--input-dir", type=Path, default=project_root / "input",
-                        help="輸入資料夾")
-    parser.add_argument("--out-dir", type=Path, default=project_root / "output",
-                        help="輸出資料夾（不存在會自動建立）")
-    parser.add_argument(
-        "--customer",
-        type=parse_customer_arg,
-        default=None,
-        metavar="AVTC|RAKEN",
-        help="只處理指定工廠；省略時處理所有有輸入資料的工廠",
-    )
-    parser.add_argument(
-        "--avtc-mode",
-        choices=("dps-pp", "ctb"),
-        default=None,
-        help=(
-            "AVTC 報表模式：dps-pp 產出 DPS/PP/DPS+PP，"
-            "ctb 只由 CTB 版型排程並產出 CTB/ETA；省略時由介面選擇"
-        ),
-    )
-    parser.add_argument("--dps", type=Path, default=None,
-                        help="DPS 來源檔；省略時於輸入資料夾自動尋找")
-    parser.add_argument("--pp", type=Path, default=None,
-                        help="PP 來源檔；省略時於輸入資料夾自動尋找")
-    parser.add_argument("--skip-dps", action="store_true", help="不產生 DPS 報表")
-    parser.add_argument("--skip-pp", action="store_true", help="不產生 PP 報表")
-    parser.add_argument("--skip-dps-pp", action="store_true", help="不產生 DPS+PP 報表")
-    parser.add_argument("--skip-ctb", action="store_true", help="不產生 CTB 報表")
-
-    parser.add_argument("--include-star-parts", action="store_true",
-                        help="保留結尾帶 * 的 DPS 料號（預設排除，與人工整理規則一致）")
-    parser.add_argument("--dps-tail-cutoff", default="auto",
-                        help="DPS 末欄彙總桶起始日：auto / none / YYYY-MM-DD")
-
-    parser.add_argument("--pp-plan", default="Production Input", help="PP 的 Plan 篩選值")
-    parser.add_argument("--pp-start-week", default="auto",
-                        help="PP 起始週：auto（依報表日推算）或週數")
-    parser.add_argument("--pp-base-year", default=None,
-                        help="PP 主年度兩位數（例 26）；省略時依報表日判斷")
-    parser.add_argument("--pp-report-date", type=parse_date_arg, default=None,
-                        help="PP 報表基準日；省略時取樞紐快取的更新日期")
-    parser.add_argument("--dps-pp-current-week", default="auto",
-                        help="DPS+PP 目前週：auto（依執行日推算；週五提前用下一週）或週數")
-    parser.add_argument("--raken-dps-pp-weeks", type=int, choices=(2, 3, 4), default=None,
-                        help="RAKEN DPS+PP 的 DPS 保留週數（含本週）；省略時依 INI，Windows exe 會跳出選擇視窗")
-
-    parser.add_argument("--compare", action="store_true",
-                        help="與來源檔內既有的人工整理版逐格對帳並列出差異")
-    parser.add_argument("--quiet", action="store_true", help="只輸出錯誤訊息")
-    parser.add_argument("--no-pause", action="store_true",
-                        help="Windows exe 模式下完成後不等待按 Enter")
-    return parser
 
 
 def _error_message(exc: BaseException) -> str:
@@ -1885,155 +1804,6 @@ def build_run_contexts(args) -> list[RunContext]:
         ]
 
     return []
-
-
-def log_path_label(paths: Sequence[Path]) -> str:
-    return "、".join(str(path) for path in paths)
-
-
-def log_dropped_zero_dps_rows(rows: Sequence[dict]) -> None:
-    if not rows:
-        return
-    log(f"  已略過 0 數量 DPS 列：{len(rows)} 列")
-    for item in rows[:20]:
-        source = item.get("source")
-        source_name = source.name if isinstance(source, Path) else str(source)
-        log(f"      - {source_name} row {item['row']}：{item['part_number']}")
-    if len(rows) > 20:
-        log(f"      ...（其餘 {len(rows) - 20} 列省略）")
-
-
-def log_trimmed_trailing_zero_dates(dates: Sequence[dt.date], label: str = "DPS") -> None:
-    if not dates:
-        return
-    if len(dates) == 1:
-        log(f"  {label} 尾端空白日期欄：已略過 1 欄（{dates[0]}）")
-    else:
-        log(
-            f"  {label} 尾端空白日期欄：已略過 {len(dates)} 欄"
-            f"（{dates[0]} ~ {dates[-1]}）"
-        )
-
-
-def resolve_dps_tail_cutoff(
-    dps_path: Path,
-    tail_cutoff_arg: str,
-    sheet_keywords: Sequence[str] = DPS_SOURCE_SHEET_KEYWORDS,
-    part_number_headers: Sequence[str] = DPS_PART_NUMBER_HEADERS,
-) -> dt.date | None:
-    if tail_cutoff_arg.lower() == "none":
-        return None
-    if tail_cutoff_arg.lower() == "auto":
-        wb = load_workbook(dps_path, data_only=True)
-        try:
-            ws = first_sheet_matching_keywords(wb, sheet_keywords)
-            header_row, _pn_col, _pn_header = find_dps_header(ws, part_number_headers)
-            dates = [d for d in (header_date(c) for c in ws[header_row]) if d]
-            max_date = max(dates) if dates else None
-        finally:
-            wb.close()
-        return detect_dps_tail_cutoff(dps_path, max_date) if max_date else None
-    return parse_date_arg(tail_cutoff_arg)
-
-
-def resolve_dps_tail_cutoff_for_paths(
-    dps_paths: Sequence[Path],
-    args,
-    sheet_keywords: Sequence[str] = DPS_SOURCE_SHEET_KEYWORDS,
-    part_number_headers: Sequence[str] = DPS_PART_NUMBER_HEADERS,
-) -> dt.date | None:
-    if args.dps_tail_cutoff.lower() == "none":
-        return None
-    if args.dps_tail_cutoff.lower() != "auto":
-        return parse_date_arg(args.dps_tail_cutoff)
-
-    cutoffs = []
-    for dps_path in dps_paths:
-        try:
-            cutoff = resolve_dps_tail_cutoff(
-                dps_path,
-                args.dps_tail_cutoff,
-                sheet_keywords=sheet_keywords,
-                part_number_headers=part_number_headers,
-            )
-        except (SystemExit, Exception) as exc:  # noqa: BLE001 - 壞檔稍後合併時會再略過
-            warn(f"DPS 來源檔 {dps_path.name} 無法推斷末欄彙總桶，已略過此步。原因：{exc}")
-            continue
-        if cutoff is not None:
-            cutoffs.append(cutoff)
-
-    unique = sorted(set(cutoffs))
-    if not unique:
-        return None
-    if len(unique) > 1:
-        warn(
-            "多份 DPS 來源檔推斷出不同末欄彙總桶，"
-            f"將使用最早日期 {unique[0]}；候選：{', '.join(map(str, unique))}"
-        )
-    return unique[0]
-
-
-def log_single_dps_info(info: dict, dps_out: Path, title: str) -> None:
-    log(f"\n--- {title} ---")
-    log(f"  來源            ：{info['source'].name}")
-    log(f"  來源工作表      ：{info['source_sheet']}")
-    log(f"  料號欄          ：{info['part_number_header']}")
-    log(f"  表頭列          ：第 {info['header_row']} 列")
-    log(f"  日期欄          ：{info['date_columns']} 欄 / {info['dates']} 個日期"
-        f"（{info['date_range'][0]} ~ {info['date_range'][1]}，D+N 兩班合併）")
-    if info["tail_cutoff"]:
-        log(f"  末欄彙總桶      ：{info['tail_cutoff']} 起之日期併入同一欄"
-            f"（沿用既有整理後版面）")
-    else:
-        log("  末欄彙總桶      ：未使用，每個日期各自成欄")
-    log(f"  輸出            ：{info['rows']} 列 x {info['out_columns']} 個日期欄，"
-        f"合計 {info['grand_total']:,} pcs")
-    if info["excluded"]:
-        total = clean_number(sum(info["excluded"].values()))
-        log(f"  已排除 * 料號   ：{len(info['excluded'])} 個，合計 {total:,} pcs"
-            f"（用 --include-star-parts 可保留）")
-        for pn, qty in sorted(info["excluded"].items()):
-            log(f"      - {pn}  {clean_number(qty):,}")
-    if info["text_cells"]:
-        log(f"  日期區文字格    ：{info['text_cells']} 格（已當 0 計）")
-    log_dropped_zero_dps_rows(info.get("dropped_zero_rows", []))
-    log_trimmed_trailing_zero_dates(info.get("trimmed_trailing_zero_dates", []))
-    log("  輸出格式        ：料號文字；數據與 total 為數值")
-    log(f"  產出檔          ：{dps_out}")
-
-
-def log_merged_dps_info(info: dict, dps_out: Path, title: str) -> None:
-    log(f"\n--- {title} ---")
-    log(f"  模式            ：合併所有可用 DPS 檔")
-    log(f"  成功併入        ：{len(info['sources'])} 份")
-    for detail in info["source_details"]:
-        log(
-            f"      - {detail['source'].name}；sheet={detail['source_sheet']}；"
-            f"料號欄={detail['part_number_header']}；"
-            f"日期={detail['date_range'][0]} ~ {detail['date_range'][1]}"
-        )
-    if info["skipped"]:
-        log(f"  已略過          ：{len(info['skipped'])} 份")
-        for path, reason in info["skipped"]:
-            log(f"      - {path.name}：{reason}")
-    log(f"  日期欄          ：{info['date_columns']} 欄 / {info['dates']} 個日期"
-        f"（{info['date_range'][0]} ~ {info['date_range'][1]}，同料號同日期累加）")
-    if info["tail_cutoff"]:
-        log(f"  末欄彙總桶      ：{info['tail_cutoff']} 起之日期併入同一欄")
-    else:
-        log("  末欄彙總桶      ：未使用，每個日期各自成欄")
-    log(f"  輸出            ：{info['rows']} 列 x {info['out_columns']} 個日期欄，"
-        f"合計 {info['grand_total']:,} pcs")
-    if info["excluded"]:
-        total = clean_number(sum(info["excluded"].values()))
-        log(f"  已排除 * 料號   ：{len(info['excluded'])} 個，合計 {total:,} pcs"
-            f"（用 --include-star-parts 可保留）")
-    if info["text_cells"]:
-        log(f"  日期區文字格    ：{info['text_cells']} 格（已當 0 計）")
-    log_dropped_zero_dps_rows(info.get("dropped_zero_rows", []))
-    log_trimmed_trailing_zero_dates(info.get("trimmed_trailing_zero_dates", []))
-    log("  輸出格式        ：料號文字；數據與 total 為數值")
-    log(f"  產出檔          ：{dps_out}")
 
 
 def run_dps_report(args, context: RunContext, progress: Progress | None = None) -> dict:

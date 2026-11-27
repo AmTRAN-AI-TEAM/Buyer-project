@@ -81,7 +81,22 @@ buyer-reports/
 ├── AVTC_ctb_eta_days.ini       # 舊版 AVTC 設定，現行 AVTC 不再讀取
 ├── Raken_ctb_eta_days.ini      # RAKEN CTB ETA Supplier Site 提前天數
 ├── buyer_reports/              # 主程式模組
-│   ├── common.py               # 共用工具、log、Excel helper、Windows exe 判斷
+│   ├── common.py               # Excel / 設定相容門面（保留既有匯入名稱）
+│   ├── runtime.py              # 終端機、GUI log / progress、Windows exe 判斷
+│   ├── ctb_components/         # CTB 子元件
+│   │   ├── models.py           # CTB 共用資料模型
+│   │   ├── schedule.py         # CTB / ETA 純排程計算
+│   │   └── sources.py          # BOM、open po、over shortage、DPS+PP 讀取
+│   ├── ctb_models.py           # 舊匯入名稱的相容門面
+│   ├── ctb_schedule.py         # 舊匯入名稱的相容門面
+│   ├── runner_components/      # CLI / 執行流程子元件
+│   │   ├── cli.py              # 命令列參數
+│   │   └── models.py           # RunContext
+│   ├── raken_components/       # RAKEN 資料模型
+│   │   └── models.py
+│   ├── pp_components/          # PP 資料模型
+│   │   └── models.py
+│   ├── report_logging.py       # DPS cutoff 與執行摘要
 │   ├── dps.py                  # DPS 解析與輸出
 │   ├── pp.py                   # PP 樞紐快取 / 非樞紐工作表解析、期間推導與輸出
 │   ├── dps_pp.py               # DPS+PP 整合輸出
@@ -89,6 +104,7 @@ buyer-reports/
 │   ├── eta.py                  # ETA 獨立輸出
 │   ├── compare.py              # 對帳工具
 │   └── runner.py               # CLI、找檔與執行流程
+├── tests/                      # 不需載入大型 Excel 的排程單元測試
 ├── input/                      # 輸入：把來源 Excel 放這裡
 │   ├── AVTC/
 │   │   ├── DPS_PP/              # AVTC DPS、PP 原始檔

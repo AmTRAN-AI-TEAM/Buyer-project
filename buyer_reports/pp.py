@@ -8,7 +8,6 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -39,6 +38,7 @@ from .common import (
     write_number_cell,
     write_text_cell,
 )
+from .pp_components.models import LayoutInfo
 
 SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -54,12 +54,6 @@ PP_SOURCE_FORMAT_PIVOT = "pivot"
 PP_SOURCE_FORMAT_FLAT = "flat"
 FLAT_PP_ROW_KEY_PREFIX = "\x1fflat-pp-row:"
 
-
-@dataclass(frozen=True)
-class LayoutInfo:
-    labels: list[str] | None
-    customers: list[str]
-    hidden_labels: list[str]
 
 # ---------------------------------------------------------------------------
 # PP：樞紐快取解析
