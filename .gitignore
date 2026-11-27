@@ -9,6 +9,8 @@ output/RAKEN/*
 !output/RAKEN/.gitkeep
 !output/AVTC/CTB/
 !output/AVTC/DPS_PP/
+output/AVTC/CTB/*
+output/AVTC/DPS_PP/*
 !output/AVTC/CTB/.gitkeep
 !output/AVTC/DPS_PP/.gitkeep
 
