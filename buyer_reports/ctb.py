@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import posixpath
 import re
+import tempfile
+import zipfile
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
+from xml.etree import ElementTree as ET
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import CellIsRule
@@ -187,6 +192,204 @@ def _ctb_template_sheet_name(wb) -> str | None:
         (sheet_name for sheet_name in wb.sheetnames if keyword in normalize_label(sheet_name)),
         None,
     )
+
+
+_OOXML_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_OOXML_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_MARKUP_COMPATIBILITY_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_X15_NS = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main"
+_X15AC_NS = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"
+_WORKSHEET_REL_TYPE = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+)
+_CALC_CHAIN_REL_TYPE = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"
+)
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _workbook_rel_target_part(target: str) -> str:
+    """Resolve a workbook relationship target to an XLSX ZIP member path."""
+    target = target.replace("\\", "/")
+    if target.startswith("/"):
+        return target.lstrip("/")
+    return posixpath.normpath(posixpath.join("xl", target))
+
+
+def _serialize_xml(root: ET.Element, default_namespace: str) -> bytes:
+    ET.register_namespace("", default_namespace)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _create_ctb_required_workbook(source_path: Path, destination_path: Path) -> None:
+    """Create a small XLSX view containing only the sheets CTB actually reads.
+
+    The source workbook can contain a very large manual-comparison sheet.  Using
+    openpyxl to load that workbook in normal mode makes it parse every worksheet,
+    even though CTB only needs four of them.  Filtering the XLSX package directly
+    avoids parsing or copying the large worksheet while leaving the source file
+    untouched.
+    """
+    required_sheet_names = {
+        normalize_label(CTB_BOM_SHEET),
+        normalize_label(CTB_OVER_SHORTAGE_SHEET),
+        normalize_label(CTB_OPEN_PO_SHEET),
+        *(normalize_label(name) for name in CTB_TEMPLATE_SHEET_NAMES),
+    }
+
+    workbook_xml_name = "xl/workbook.xml"
+    workbook_rels_name = "xl/_rels/workbook.xml.rels"
+    content_types_name = "[Content_Types].xml"
+    calc_chain_part = "xl/calcChain.xml"
+
+    with zipfile.ZipFile(source_path, "r") as source_zip:
+        workbook_root = ET.fromstring(source_zip.read(workbook_xml_name))
+        rels_root = ET.fromstring(source_zip.read(workbook_rels_name))
+        content_types_root = ET.fromstring(source_zip.read(content_types_name))
+
+        sheets_node = next(
+            (node for node in workbook_root if _xml_local_name(node.tag) == "sheets"),
+            None,
+        )
+        if sheets_node is None:
+            raise SystemExit(f"{source_path.name} 找不到 XLSX sheets 定義")
+
+        sheet_nodes = list(sheets_node)
+        kept_sheet_indexes: dict[int, int] = {}
+        dropped_sheet_rel_ids: set[str] = set()
+        kept_sheet_names: list[str] = []
+        for old_index, sheet_node in enumerate(sheet_nodes):
+            sheet_name = normalize_label(sheet_node.attrib.get("name", ""))
+            rel_id = sheet_node.attrib.get(f"{{{_OOXML_REL_NS}}}id", "")
+            if sheet_name in required_sheet_names:
+                kept_sheet_indexes[old_index] = len(kept_sheet_names)
+                kept_sheet_names.append(sheet_node.attrib.get("name", ""))
+            elif rel_id:
+                dropped_sheet_rel_ids.add(rel_id)
+                sheets_node.remove(sheet_node)
+
+        expected_sheet_names = {
+            normalize_label(CTB_BOM_SHEET),
+            normalize_label(CTB_OVER_SHORTAGE_SHEET),
+            normalize_label(CTB_OPEN_PO_SHEET),
+        }
+        if not expected_sheet_names.issubset({normalize_label(name) for name in kept_sheet_names}):
+            raise SystemExit(
+                f"{source_path.name} 缺少 CTB 暫存檔所需工作表："
+                f"{', '.join(sorted(expected_sheet_names))}"
+            )
+        if not any(
+            normalize_label(name) in {normalize_label(item) for item in CTB_TEMPLATE_SHEET_NAMES}
+            for name in kept_sheet_names
+        ):
+            raise SystemExit(f"{source_path.name} 找不到 CTB 版型工作表")
+
+        # Re-index local worksheet names such as _xlnm._FilterDatabase after
+        # removing the unused sheets.  Definitions belonging to removed sheets
+        # are not useful in the temporary view and can point to invalid tabs.
+        for node in list(workbook_root):
+            if _xml_local_name(node.tag) != "definedNames":
+                continue
+            for defined_name in list(node):
+                local_sheet_id = defined_name.attrib.get("localSheetId")
+                if local_sheet_id is None:
+                    continue
+                try:
+                    old_index = int(local_sheet_id)
+                except ValueError:
+                    node.remove(defined_name)
+                    continue
+                new_index = kept_sheet_indexes.get(old_index)
+                if new_index is None:
+                    node.remove(defined_name)
+                else:
+                    defined_name.set("localSheetId", str(new_index))
+
+        for node in workbook_root.iter():
+            if _xml_local_name(node.tag) != "workbookView":
+                continue
+            active_tab = node.attrib.get("activeTab")
+            if active_tab is None:
+                continue
+            try:
+                old_index = int(active_tab)
+            except ValueError:
+                node.attrib.pop("activeTab", None)
+                continue
+            node.set("activeTab", str(kept_sheet_indexes.get(old_index, 0)))
+
+        dropped_parts: set[str] = {calc_chain_part}
+        for rel in list(rels_root):
+            rel_type = rel.attrib.get("Type", "")
+            rel_id = rel.attrib.get("Id", "")
+            target = rel.attrib.get("Target", "")
+            if rel_id in dropped_sheet_rel_ids:
+                dropped_parts.add(_workbook_rel_target_part(target))
+                rels_root.remove(rel)
+            elif rel_type == _CALC_CHAIN_REL_TYPE:
+                rels_root.remove(rel)
+
+        for part_name in tuple(dropped_parts):
+            if not part_name.startswith("xl/worksheets/") or not part_name.endswith(".xml"):
+                continue
+            worksheet_name = part_name.rsplit("/", 1)[-1]
+            dropped_parts.add(f"xl/worksheets/_rels/{worksheet_name}.rels")
+
+        for node in list(content_types_root):
+            part_name = node.attrib.get("PartName", "").lstrip("/")
+            if part_name in dropped_parts:
+                content_types_root.remove(node)
+
+        ET.register_namespace("r", _OOXML_REL_NS)
+        ET.register_namespace("mc", _MARKUP_COMPATIBILITY_NS)
+        ET.register_namespace("x15", _X15_NS)
+        ET.register_namespace("x15ac", _X15AC_NS)
+        workbook_bytes = _serialize_xml(workbook_root, _OOXML_MAIN_NS)
+        ET.register_namespace("", _PACKAGE_REL_NS)
+        rels_bytes = ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
+        content_types_bytes = _serialize_xml(content_types_root, _CONTENT_TYPES_NS)
+
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(destination_path, "w") as destination_zip:
+            for info in source_zip.infolist():
+                member_name = info.filename
+                if member_name in dropped_parts:
+                    continue
+                if member_name == workbook_xml_name:
+                    data = workbook_bytes
+                elif member_name == workbook_rels_name:
+                    data = rels_bytes
+                elif member_name == content_types_name:
+                    data = content_types_bytes
+                else:
+                    data = source_zip.read(info)
+                destination_zip.writestr(info, data)
+
+
+@contextmanager
+def _temporary_ctb_source_view(
+    bom_path: Path,
+    open_po_path: Path,
+    over_shortage_path: Path,
+    template_path: Path,
+) -> Iterator[tuple[Path, Path, Path, Path]]:
+    """Yield CTB source paths, using a cleaned temporary workbook when shared."""
+    source_paths = (bom_path, open_po_path, over_shortage_path, template_path)
+    resolved_paths = {path.resolve() for path in source_paths}
+    if len(resolved_paths) != 1:
+        yield source_paths
+        return
+
+    source_path = source_paths[0]
+    with tempfile.TemporaryDirectory(prefix="buyer-reports-ctb-") as temp_dir:
+        filtered_path = Path(temp_dir) / f"{source_path.stem}-ctb-required.xlsx"
+        _create_ctb_required_workbook(source_path, filtered_path)
+        yield (filtered_path, filtered_path, filtered_path, filtered_path)
 
 
 def workbook_has_sheet(path: Path, sheet_name: str) -> bool:
@@ -2261,49 +2464,59 @@ def generate_ctb(
             "AVTC CTB 必須提供固定 1123 CTB 版型（檔名需含 CTB，且 E 欄含 SET/SMT/JIT、"
             "G 欄為 MOQ、P 欄為 ETA 目標、Q 欄起為日期期間）。"
         )
-    periods, demand_by_parent = read_dps_pp(dps_pp_path)
-    bom_rows = read_bom_rows(bom_path, periods, demand_by_parent)
-    shortage = read_over_shortage(over_shortage_path)
-    open_po = read_open_po(open_po_path)
-    parts_by_part, part_order = build_part_map(periods, bom_rows, shortage, open_po)
-    valid_template_path = template_path
-    assign_open_po_vendors(open_po, parts_by_part, _read_template_eta_vendor_by_site(valid_template_path))
-    parts = filter_ctb_parts(parts_by_part, part_order)
+    original_template_path = template_path
+    with _temporary_ctb_source_view(
+        bom_path,
+        open_po_path,
+        over_shortage_path,
+        template_path,
+    ) as (effective_bom_path, effective_open_po_path, effective_over_shortage_path, effective_template_path):
+        periods, demand_by_parent = read_dps_pp(dps_pp_path)
+        bom_rows = read_bom_rows(effective_bom_path, periods, demand_by_parent)
+        shortage = read_over_shortage(effective_over_shortage_path)
+        open_po = read_open_po(effective_open_po_path)
+        parts_by_part, part_order = build_part_map(periods, bom_rows, shortage, open_po)
+        assign_open_po_vendors(
+            open_po,
+            parts_by_part,
+            _read_template_eta_vendor_by_site(effective_template_path),
+        )
+        parts = filter_ctb_parts(parts_by_part, part_order)
 
-    wb = Workbook()
-    stats = write_ctb_from_template(
-        wb,
-        valid_template_path,
-        periods,
-        parts_by_part,
-        shortage,
-        open_po,
-        dps_cutoff_end=dps_cutoff_end,
-        default_eta_lead_days=default_eta_lead_days,
-        eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
-    )
-    eta_periods = stats.pop("eta_periods", periods)
-    template_eta_rows = stats.pop("eta_report_rows", [])
-    copy_dps_pp_sheet(wb, dps_pp_path)
-    write_auxiliary_sheets(wb, periods, bom_rows, shortage, open_po)
+        wb = Workbook()
+        stats = write_ctb_from_template(
+            wb,
+            effective_template_path,
+            periods,
+            parts_by_part,
+            shortage,
+            open_po,
+            dps_cutoff_end=dps_cutoff_end,
+            default_eta_lead_days=default_eta_lead_days,
+            eta_lead_days_by_supplier_site=eta_lead_days_by_supplier_site,
+        )
+        eta_periods = stats.pop("eta_periods", periods)
+        template_eta_rows = stats.pop("eta_report_rows", [])
+        copy_dps_pp_sheet(wb, dps_pp_path)
+        write_auxiliary_sheets(wb, periods, bom_rows, shortage, open_po)
 
-    eta_info: dict[str, int | Path | None] = {"output": None, "rows": 0, "periods": 0}
-    if eta_output_path is not None:
-        if eta_progress_callback is not None:
-            eta_progress_callback()
-        eta_info = write_eta_report(eta_output_path, eta_periods, template_eta_rows)
+        eta_info: dict[str, int | Path | None] = {"output": None, "rows": 0, "periods": 0}
+        if eta_output_path is not None:
+            if eta_progress_callback is not None:
+                eta_progress_callback()
+            eta_info = write_eta_report(eta_output_path, eta_periods, template_eta_rows)
 
-    _enable_formula_recalculation(wb)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    unhide_workbook_columns(wb)
-    wb.save(output_path)
+        _enable_formula_recalculation(wb)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        unhide_workbook_columns(wb)
+        wb.save(output_path)
     return {
         **stats,
         "dps_pp_source": dps_pp_path,
         "bom_source": bom_path,
         "open_po_source": open_po_path,
         "over_shortage_source": over_shortage_path,
-        "template_source": valid_template_path if stats.get("mode") == "template" else None,
+        "template_source": original_template_path if stats.get("mode") == "template" else None,
         "eta_output": eta_info["output"],
         "eta_report_rows": eta_info["rows"],
         "eta_report_periods": eta_info["periods"],

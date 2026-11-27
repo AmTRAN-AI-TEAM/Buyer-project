@@ -61,7 +61,8 @@
 9. 若 CTB 版型以週欄表示一整週，cutoff 日期會對應到涵蓋該日期的週欄；例如 `WK41` 的 `10/3-10/9` 會涵蓋 `2026-10-09`，不要求欄位日期必須等於週末日期。
 10. AVTC 必須提供檔名含 `CTB`、且符合固定 1123 欄位的原始 CTB 版型；程式會沿用該 sheet 的表頭、日期欄、列順序與格式，
     保留 E/F/G/H/J/K/L 等版型欄位，重算 M/N/O、P 與 Q 起的計算內容。若沒有固定版型，AVTC CTB 會略過並在 log 顯示原因。
-11. CTB 主表的 `OVER SHORTAGE` 與 Balance 期間欄、輔助頁 `over shortage` 的 `Over Shortage` 欄若為負數，會以紅色字體顯示。
+11. 若 AVTC 的四個 CTB 來源 sheet 位於同一個原始 Excel 檔，執行時會建立只保留 `BOM1`、`CTB-排程` / `CTB`、`over shortage`、`open po` 的暫存工作簿供 CTB 使用；原始檔（包含大型 `比對` sheet）不會被修改，暫存檔於本次執行結束後自動清除。
+12. CTB 主表的 `OVER SHORTAGE` 與 Balance 期間欄、輔助頁 `over shortage` 的 `Over Shortage` 欄若為負數，會以紅色字體顯示。
 
 ### ETA
 
