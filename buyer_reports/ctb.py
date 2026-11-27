@@ -59,6 +59,10 @@ CTB_BOM_SHEET = "BOM1"
 CTB_OVER_SHORTAGE_SHEET = "over shortage"
 CTB_OPEN_PO_SHEET = "open po"
 CTB_DPS_PP_SHEET = "DPS+PP"
+# The fixed AVTC workbook's BOM1 formulas use the embedded DPS/PP/DPS+PP
+# sheets.  They are small formula dependencies, not additional external
+# inputs, and must remain in the filtered workbook for Excel/Calc recalculation.
+CTB_FORMULA_DEPENDENCY_SHEETS = ("DPS", "PP", CTB_DPS_PP_SHEET)
 # 保留舊版程式新建 CTB 版面的欄位常數；AVTC 未來固定走 template flow。
 CTB_ROW_TYPE_COL = 13
 CTB_FIRST_PERIOD_COL = 14
@@ -227,18 +231,19 @@ def _serialize_xml(root: ET.Element, default_namespace: str) -> bytes:
 
 
 def _create_ctb_required_workbook(source_path: Path, destination_path: Path) -> None:
-    """Create a small XLSX view containing only the sheets CTB actually reads.
+    """Create a small XLSX view containing CTB and its formula dependencies.
 
     The source workbook can contain a very large manual-comparison sheet.  Using
     openpyxl to load that workbook in normal mode makes it parse every worksheet,
-    even though CTB only needs four of them.  Filtering the XLSX package directly
-    avoids parsing or copying the large worksheet while leaving the source file
-    untouched.
+    even though CTB only needs a small set of calculation sheets.  Filtering the
+    XLSX package directly avoids parsing or copying the large worksheet while
+    leaving the source file untouched.
     """
     required_sheet_names = {
         normalize_label(CTB_BOM_SHEET),
         normalize_label(CTB_OVER_SHORTAGE_SHEET),
         normalize_label(CTB_OPEN_PO_SHEET),
+        *(normalize_label(name) for name in CTB_FORMULA_DEPENDENCY_SHEETS),
         *(normalize_label(name) for name in CTB_TEMPLATE_SHEET_NAMES),
     }
 
@@ -2063,6 +2068,75 @@ def _clear_tail_values(ws, row_idx: int, first_col: int) -> None:
     return
 
 
+def _rewrite_sheet_references(wb, old_name: str, new_name: str) -> None:
+    """Update formulas after renaming the source CTB sheet.
+
+    BOM1 in the 1123 workbook refers to the source sheet as ``CTB-排程``.
+    CTB-only output exposes the same sheet as ``CTB``; leaving those formulas
+    unchanged makes Calc report ``#NAME?`` even though the source data is valid.
+    """
+    if old_name == new_name:
+        return
+    old_quoted = f"'{old_name}'!"
+    new_quoted = f"'{new_name}'!"
+    old_plain = f"{old_name}!"
+    new_plain = f"{new_name}!"
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                value = cell.value
+                if not isinstance(value, str) or not value.startswith("="):
+                    continue
+                updated = value.replace(old_quoted, new_quoted).replace(old_plain, new_plain)
+                if updated != value:
+                    cell.value = updated
+
+
+def _remove_external_formula_references(wb) -> None:
+    """Make the embedded CTB support sheets self-contained.
+
+    Some historical AVTC support sheets contain formulas such as
+    ``VLOOKUP(...,[1]DPS整理後!...)``.  Those workbook links are not available in
+    CTB-only mode and are interpreted differently by Excel and LibreOffice.
+    If the referenced sheet is embedded in this workbook, rewrite the formula
+    to an internal sheet reference.  Otherwise remove the unusable formula;
+    keeping it would make the support sheet display ``#NAME?`` when opened.
+    """
+    sheet_names = {ws.title for ws in wb.worksheets}
+    external_ref_pattern = re.compile(r"\[([^\]]+)\]([^!]+)!")
+
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                value = cell.value
+                if not isinstance(value, str) or not value.startswith("="):
+                    continue
+                if "[" not in value or "]" not in value:
+                    continue
+
+                unresolved = False
+
+                def replace_reference(match: re.Match[str]) -> str:
+                    nonlocal unresolved
+                    external_sheet = match.group(2)
+                    if external_sheet in sheet_names:
+                        return f"'{external_sheet}'!"
+                    unresolved = True
+                    return match.group(0)
+
+                updated = external_ref_pattern.sub(replace_reference, value)
+                if unresolved:
+                    cell.value = None
+                elif updated != value:
+                    cell.value = updated
+
+    # Do not preserve externalLink XML parts when saving the self-contained
+    # CTB output.  This also prevents Excel/LibreOffice link prompts.
+    external_links = getattr(wb, "_external_links", None)
+    if external_links is not None:
+        external_links.clear()
+
+
 def _write_avtc_template_static(ws, row_idx: int, part: CtbPart, row_type: str) -> None:
     """Rewrite only AVTC's calculated columns and preserve 1123 static fields."""
     existing_model = ws.cell(row_idx, 2).value
@@ -2443,6 +2517,243 @@ def write_ctb_from_template(
     finally:
         template_wb.close()
         formula_wb.close()
+
+
+def generate_avtc_ctb_from_template(
+    template_path: Path,
+    output_path: Path,
+    eta_output_path: Path | None = None,
+    *,
+    eta_progress_callback: Callable[[], None] | None = None,
+) -> dict:
+    """Schedule ETA directly in the fixed AVTC CTB workbook.
+
+    This is intentionally separate from :func:`generate_ctb`.  The latter
+    reconstructs demand from DPS+PP/BOM and is used by the legacy CTB flow;
+    this flow treats the CTB workbook as the source/template and changes only
+    ETA period cells.  The large manual-comparison sheet is removed from a
+    temporary XLSX view before openpyxl reads the workbook.
+    """
+    if not workbook_is_fixed_avtc_template(template_path):
+        raise SystemExit(
+            "AVTC CTB 必須提供固定 1123 CTB 版型（檔名需含 CTB，且 E 欄含 SET/SMT/JIT、"
+            "G 欄為 MOQ、P 欄為 ETA 目標、Q 欄起為日期期間）。"
+        )
+
+    with _temporary_ctb_source_view(
+        template_path,
+        template_path,
+        template_path,
+        template_path,
+    ) as (_bom_path, _open_po_path, _shortage_path, effective_template_path):
+        values_wb = load_workbook(effective_template_path, data_only=True)
+        formula_wb = load_workbook(
+            effective_template_path,
+            data_only=False,
+            keep_links=False,
+        )
+        try:
+            values_name = _ctb_template_sheet_name(values_wb)
+            formula_name = _ctb_template_sheet_name(formula_wb)
+            if values_name is None or formula_name is None:
+                raise SystemExit(
+                    f"{template_path.name} 內找不到名稱包含 {CTB_TEMPLATE_SHEET_KEYWORD!r} 的工作表"
+                )
+            missing_dependencies = [
+                sheet_name
+                for sheet_name in (
+                    CTB_BOM_SHEET,
+                    CTB_OVER_SHORTAGE_SHEET,
+                    CTB_OPEN_PO_SHEET,
+                    *CTB_FORMULA_DEPENDENCY_SHEETS,
+                )
+                if _sheet_name(values_wb, sheet_name) is None
+            ]
+            if missing_dependencies:
+                raise SystemExit(
+                    f"{template_path.name} 缺少 CTB 公式相依工作表："
+                    + ", ".join(missing_dependencies)
+                )
+            values_ws = values_wb[values_name]
+            formula_ws = formula_wb[formula_name]
+            period_columns = _template_period_columns(values_ws)
+            if not period_columns:
+                raise SystemExit(f"{template_path.name} 的 CTB 找不到日期期間欄")
+            periods = [period for _col, period in period_columns]
+            template_rows = values_ws.max_row
+
+            # Keep the filtered support sheets (BOM1, over shortage, open po)
+            # in the output, but present the schedule sheet under the stable
+            # public name CTB.
+            formula_ws.title = CTB_SHEET
+            _rewrite_sheet_references(formula_wb, formula_name, CTB_SHEET)
+            _remove_external_formula_references(formula_wb)
+            formula_wb.active = formula_wb.index(formula_ws)
+
+            demand_rows = eta_rows = other_rows = balance_rows = 0
+            template_parts: set[str] = set()
+            eta_report_rows: list[EtaReportRow] = []
+
+            row_idx = 5
+            while row_idx <= values_ws.max_row:
+                if _ctb_row_type(values_ws, row_idx).casefold() != "demand":
+                    row_idx += 1
+                    continue
+
+                group_start = row_idx
+                row_idx += 1
+                while (
+                    row_idx <= values_ws.max_row
+                    and _ctb_row_type(values_ws, row_idx).casefold() != "demand"
+                ):
+                    row_idx += 1
+                group_rows = list(range(group_start, row_idx))
+                part_no = normalize_part_number(values_ws.cell(group_start, 3).value)
+                if part_no:
+                    template_parts.add(part_no)
+
+                demand_row = group_start
+                other_row_indices = [
+                    row
+                    for row in group_rows
+                    if _ctb_row_type(values_ws, row).casefold() == "other"
+                ]
+                balance_row = next(
+                    (
+                        row
+                        for row in group_rows
+                        if _is_balance_row_type(_ctb_row_type(values_ws, row))
+                    ),
+                    None,
+                )
+                eta_row_indices = [
+                    row
+                    for row in group_rows
+                    if _ctb_row_type(values_ws, row).casefold() == "eta"
+                ]
+
+                demand_values = [
+                    numeric(values_ws.cell(demand_row, col).value)
+                    for col, _period in period_columns
+                ]
+                other_values = [
+                    sum(
+                        numeric(values_ws.cell(row, col).value)
+                        for row in other_row_indices
+                    )
+                    for col, _period in period_columns
+                ]
+                eta_specs = [
+                    (
+                        row,
+                        _cell_text(values_ws.cell(row, 4).value),
+                        _cell_text(values_ws.cell(row, AVTC_TEMPLATE_TYPE_COL).value),
+                    )
+                    for row in eta_row_indices
+                ]
+                initial_sum_cols = None
+                over_shortage = 0.0
+                if balance_row is not None:
+                    initial_sum_cols = _formula_sum_col_range(
+                        formula_ws.cell(balance_row, period_columns[0][0]).value
+                    )
+                    over_shortage = numeric(
+                        values_ws.cell(balance_row, AVTC_TEMPLATE_OVER_SHORTAGE_COL).value
+                    )
+
+                schedules = avtc_eta_schedule_for_template_rows(
+                    periods,
+                    eta_specs,
+                    demand=demand_values,
+                    other=other_values,
+                    over_shortage=over_shortage,
+                    initial_sum_cols=initial_sum_cols,
+                    period_start_col=period_columns[0][0],
+                )
+
+                for row in eta_row_indices:
+                    # Clear the user's previous ETA values while retaining
+                    # formulas, styles, headers and all other template data.
+                    for col, _period in period_columns:
+                        formula_ws.cell(row, col).value = None
+                    schedule = schedules.get(row, [0.0] * len(periods))
+                    for idx, (col, _period) in enumerate(period_columns):
+                        value = schedule[idx] if idx < len(schedule) else 0.0
+                        if value:
+                            write_number_cell(
+                                formula_ws.cell(row, col),
+                                clean_number(value),
+                            )
+
+                    key = _cell_text(values_ws.cell(row, 4).value)
+                    po_remain = numeric(
+                        values_ws.cell(row, AVTC_TEMPLATE_PO_REMAIN_COL).value
+                    )
+                    if key or po_remain or any(schedule):
+                        eta_report_rows.append(
+                            EtaReportRow(
+                                model=_cell_text(values_ws.cell(row, 2).value),
+                                part_no=_cell_text(values_ws.cell(row, 3).value),
+                                po_remain=po_remain,
+                                vendor=_cell_text(values_ws.cell(row, AVTC_TEMPLATE_VENDOR_COL).value),
+                                eta=schedule,
+                            )
+                        )
+
+                demand_rows += 1
+                eta_rows += len(eta_row_indices)
+                other_rows += len(other_row_indices)
+                balance_rows += 1 if balance_row is not None else 0
+
+            _apply_ctb_negative_formatting(
+                formula_ws,
+                [
+                    row
+                    for row in range(5, formula_ws.max_row + 1)
+                    if _is_balance_row_type(_ctb_row_type(formula_ws, row))
+                ],
+                period_columns,
+                over_shortage_col=AVTC_TEMPLATE_OVER_SHORTAGE_COL,
+            )
+            _enable_formula_recalculation(formula_wb)
+            unhide_workbook_columns(formula_wb)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            formula_wb.save(output_path)
+
+            eta_info: dict[str, int | Path | None] = {
+                "output": None,
+                "rows": 0,
+                "periods": 0,
+            }
+            if eta_output_path is not None:
+                if eta_progress_callback is not None:
+                    eta_progress_callback()
+                eta_info = write_eta_report(
+                    eta_output_path,
+                    periods,
+                    eta_report_rows,
+                )
+        finally:
+            values_wb.close()
+            formula_wb.close()
+
+    return {
+        "mode": "template-only",
+        "parts": len(template_parts),
+        "demand_rows": demand_rows,
+        "eta_rows": eta_rows,
+        "other_rows": other_rows,
+        "balance_rows": balance_rows,
+        "periods": len(periods),
+        "template_rows": template_rows,
+        "template_source": template_path,
+        "template_sheet": values_name,
+        "eta_periods": tuple(periods),
+        "eta_output": eta_info["output"],
+        "eta_report_rows": eta_info["rows"],
+        "eta_report_periods": eta_info["periods"],
+        "output": output_path,
+    }
 
 
 def generate_ctb(

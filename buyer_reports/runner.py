@@ -48,6 +48,7 @@ from .ctb import (
     find_optional_ctb_template_workbook,
     find_workbook_with_sheet,
     generate_ctb,
+    generate_avtc_ctb_from_template,
     has_ctb_input_candidates,
     read_open_po,
 )
@@ -158,6 +159,15 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
         default=None,
         metavar="AVTC|RAKEN",
         help="只處理指定工廠；省略時處理所有有輸入資料的工廠",
+    )
+    parser.add_argument(
+        "--avtc-mode",
+        choices=("dps-pp", "ctb"),
+        default=None,
+        help=(
+            "AVTC 報表模式：dps-pp 產出 DPS/PP/DPS+PP，"
+            "ctb 只由 CTB 版型排程並產出 CTB/ETA；省略時由介面選擇"
+        ),
     )
     parser.add_argument("--dps", type=Path, default=None,
                         help="DPS 來源檔；省略時於輸入資料夾自動尋找")
@@ -400,6 +410,80 @@ def select_customer_scope() -> str | None:
     return selected["value"]
 
 
+def select_avtc_mode_dialog() -> str | None:
+    """Show the AVTC report-mode selector used by the Windows GUI."""
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:  # pragma: no cover - depends on Windows runtime
+        warn(f"無法開啟 AVTC 報表類型視窗，改用 DPS+PP。原因：{exc}")
+        return "dps-pp"
+
+    selected = {"value": None}
+    try:
+        root = tk.Tk()
+    except Exception as exc:  # pragma: no cover - depends on Windows runtime
+        warn(f"無法建立 AVTC 報表類型視窗，改用 DPS+PP。原因：{exc}")
+        return "dps-pp"
+
+    root.title("Buyer Reports AVTC 報表類型")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    frame = ttk.Frame(root, padding=20)
+    frame.grid(row=0, column=0, sticky="nsew")
+    ttk.Label(
+        frame,
+        text="請選擇 AVTC 本次要產出的報表",
+        font=("Microsoft JhengHei UI", 11, "bold"),
+    ).grid(row=0, column=0, columnspan=2, sticky="w")
+    ttk.Label(
+        frame,
+        text="DPS+PP 與 CTB/ETA 是兩條獨立流程，請依輸入檔選擇。",
+    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 14))
+
+    def choose(value: str) -> None:
+        selected["value"] = value
+        root.destroy()
+
+    options = (
+        ("DPS+PP 報表", "dps-pp"),
+        ("CTB / ETA 報表", "ctb"),
+    )
+    for col, (label, value) in enumerate(options):
+        ttk.Button(
+            frame,
+            text=label,
+            command=lambda choice=value: choose(choice),
+            width=18,
+        ).grid(row=2, column=col, padx=4, ipadx=6, ipady=6)
+
+    ttk.Label(
+        frame,
+        text="關閉視窗會取消本次執行。",
+    ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(14, 0))
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.bind("<Escape>", lambda _event: root.destroy())
+    _center_tk_window(root)
+    root.mainloop()
+    return selected["value"]
+
+
+def select_avtc_mode_cli() -> str:
+    """Ask for the AVTC mode in a Linux/terminal-friendly interface."""
+    print("\n請選擇 AVTC 報表類型：", flush=True)
+    print("  1. DPS+PP：產出 DPS整理後、PP整理後、DPS+PP", flush=True)
+    print("  2. CTB / ETA：只使用 CTB 版型排程並產出 CTB、ETA", flush=True)
+    try:
+        answer = input("請輸入 1 或 2（預設 1）：").strip().casefold()
+    except EOFError:
+        answer = ""
+    if answer in {"2", "ctb"}:
+        return "ctb"
+    if answer not in {"", "1", "dps-pp", "dpspp"}:
+        warn("無法辨識 AVTC 報表類型，已使用預設的 DPS+PP。")
+    return "dps-pp"
+
+
 def should_prompt_customer_scope(args) -> bool:
     return (
         is_frozen_app()
@@ -411,6 +495,27 @@ def should_prompt_customer_scope(args) -> bool:
     )
 
 
+def _avtc_input_dir(args) -> Path:
+    base = args.input_dir / "AVTC"
+    mode = getattr(args, "avtc_mode", None) or "dps-pp"
+    return base / ("CTB" if mode == "ctb" else "DPS_PP")
+
+
+def should_prompt_avtc_mode(args) -> bool:
+    if args.avtc_mode is not None or args.quiet:
+        return False
+    if args.dps is not None or args.pp is not None:
+        return False
+    scope = getattr(args, "customer_scope", "all")
+    if scope.casefold() == "raken":
+        return False
+    avtc_dir = args.input_dir / "AVTC"
+    return (
+        has_excel_files(avtc_dir / "DPS_PP")
+        or has_excel_files(avtc_dir / "CTB")
+    )
+
+
 def _ctb_task_enabled_for_context(args, context: RunContext) -> bool:
     if context.name.casefold() == "raken":
         return (
@@ -419,6 +524,12 @@ def _ctb_task_enabled_for_context(args, context: RunContext) -> bool:
             and not args.skip_pp
             and not args.skip_dps_pp
             and has_raken_ctb_input_candidates(context.input_dir)
+        )
+    if context.name.casefold() == "avtc":
+        return (
+            getattr(args, "avtc_mode", "dps-pp") == "ctb"
+            and not args.skip_ctb
+            and bool(find_optional_ctb_template_workbook(context.input_dir))
         )
     return (
         not args.skip_ctb
@@ -1652,6 +1763,12 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
             _store_ctb_eta_settings(args, context, edited_settings)
             log(f"{context.label} CTB ETA 設定已由啟動畫面確認，當次 CTB 將使用畫面上的天數。")
 
+    # The desktop launcher uses the INI values for this run.  Opening a Tk
+    # dialog from the report worker thread is unsafe, and the main GUI already
+    # owns the user interaction.  The existing Windows/terminal behavior is
+    # unchanged when gui_mode is false.
+    if getattr(args, "gui_mode", False):
+        return
     if show_dialogs or args.quiet or not sys.stdin.isatty():
         return
 
@@ -1676,7 +1793,11 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
 def build_run_contexts(args) -> list[RunContext]:
     args.context_warnings = []
     for customer in args.customers:
-        (args.input_dir / customer["name"]).mkdir(parents=True, exist_ok=True)
+        customer_dir = args.input_dir / customer["name"]
+        customer_dir.mkdir(parents=True, exist_ok=True)
+        if customer["name"].casefold() == "avtc":
+            (customer_dir / "DPS_PP").mkdir(parents=True, exist_ok=True)
+            (customer_dir / "CTB").mkdir(parents=True, exist_ok=True)
 
     if args.dps is not None or args.pp is not None:
         return [
@@ -1704,13 +1825,25 @@ def build_run_contexts(args) -> list[RunContext]:
         ):
             continue
         customer_dir = args.input_dir / customer["name"]
-        if not has_excel_files(customer_dir):
+        if customer["name"].casefold() == "avtc":
+            input_dir = _avtc_input_dir(args)
+            mode_name = "CTB" if getattr(args, "avtc_mode", "dps-pp") == "ctb" else "DPS_PP"
+            out_dir = args.out_dir / customer["name"] / mode_name
+            if has_excel_files(customer_dir):
+                args.context_warnings.append(
+                    "AVTC/input 根目錄仍有 Excel；這些檔案不會處理，"
+                    f"請依模式放入 {customer_dir / 'DPS_PP'} 或 {customer_dir / 'CTB'}。"
+                )
+        else:
+            input_dir = customer_dir
+            out_dir = args.out_dir / customer["name"]
+        if not has_excel_files(input_dir):
             continue
         contexts.append(
             RunContext(
                 name=customer["name"],
-                input_dir=customer_dir,
-                out_dir=args.out_dir / customer["name"],
+                input_dir=input_dir,
+                out_dir=out_dir,
                 dps_mode=customer["dps_mode"],
                 pp_mode=customer["pp_mode"],
                 dps_pp_dps_weeks_ahead=customer["dps_pp_dps_weeks_ahead"],
@@ -2330,6 +2463,95 @@ def run_dps_pp_report(args, context: RunContext, progress: Progress | None = Non
     }
 
 
+def run_avtc_ctb_report(
+    args,
+    context: RunContext,
+    progress: Progress | None = None,
+) -> dict:
+    out_path = context.out_dir / CTB_OUTPUT_NAME
+    eta_out_path = context.out_dir / ETA_OUTPUT_NAME
+    title = f"{context.label} CTB" if context.name else "CTB"
+    eta_title = f"{context.label} ETA" if context.name else "ETA"
+    progress_steps_done = 0
+
+    def progress_step(label: str) -> None:
+        nonlocal progress_steps_done
+        if progress is not None:
+            progress.step(label)
+        progress_steps_done += 1
+
+    context.out_dir.mkdir(parents=True, exist_ok=True)
+    progress_step(f"{title}: 檢查來源")
+    try:
+        template_path = find_optional_ctb_template_workbook(context.input_dir)
+        if template_path is None:
+            raise SystemExit(
+                f"{context.input_dir} 找不到固定 AVTC CTB 版型（檔名需含 CTB）"
+            )
+        progress_step(f"{title}: 產出 CTB")
+        info = generate_avtc_ctb_from_template(
+            template_path=template_path,
+            output_path=out_path,
+            eta_output_path=eta_out_path,
+            eta_progress_callback=lambda: progress_step(f"{eta_title}: 產出報表"),
+        )
+        log(f"\n--- {title}（CTB-only）---")
+        log(
+            f"  CTB 版型來源    ：{template_path.name}"
+            "（不使用外部 DPS/PP；保留檔內公式相依工作表以支援 Excel/LibreOffice 重算）"
+        )
+        log(
+            "  ETA 日期規則    ：先清空所有 ETA；從第一個負 Balance"
+            "依 E 欄 SET/SMT/JIT 往前回推，無負值則全部留白"
+        )
+        log(
+            "  ETA 提前天數    ："
+            f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
+            f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
+            f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
+            "數量使用第一個負 Balance 的絕對值並集中於同一格"
+        )
+        log("  MOQ             ：保留 CTB 版型內容，目前不參與 ETA 計算")
+        log(
+            f"  輸出            ：{info['parts']} 個料號，"
+            f"Demand {info['demand_rows']} 列，"
+            f"ETA {info['eta_rows']} 列，"
+            f"other {info['other_rows']} 列，"
+            f"Balance {info['balance_rows']} 列，"
+            f"期間 {info['periods']} 欄"
+        )
+        log(f"  產出檔          ：{out_path}")
+        log(
+            f"  ETA 產出檔      ：{info['eta_output']}（"
+            f"{info['eta_report_rows']} 列，期間 {info['eta_report_periods']} 欄）"
+        )
+        if args.compare:
+            warn(f"{title} 目前尚未支援 CTB 逐格對帳，已略過 --compare。")
+        return {
+            "customer": context.name,
+            "kind": "CTB",
+            "ok": True,
+            "output": out_path,
+            "eta_output": info.get("eta_output"),
+        }
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 - 單一客戶 CTB 失敗不阻斷其他報表
+        while progress_steps_done < 3:
+            progress_step(
+                f"{title}: 略過報表"
+                if progress_steps_done < 2
+                else f"{eta_title}: 略過報表"
+            )
+        warn(f"{title} 無法產出，已略過。原因：{_error_message(exc)}")
+        return {
+            "customer": context.name,
+            "kind": "CTB",
+            "ok": False,
+            "error": _error_message(exc),
+            "output": out_path,
+            "stale_output": out_path.exists(),
+        }
+
+
 def run_ctb_report(
     args,
     context: RunContext,
@@ -2337,6 +2559,9 @@ def run_ctb_report(
     *,
     dps_cutoff_end: dt.date | None = None,
 ) -> dict:
+    if context.name.casefold() == "avtc" and getattr(args, "avtc_mode", "dps-pp") == "ctb":
+        return run_avtc_ctb_report(args, context, progress)
+
     out_path = context.out_dir / CTB_OUTPUT_NAME
     eta_out_path = context.out_dir / ETA_OUTPUT_NAME
     dps_pp_path = context.out_dir / DPS_PP_OUTPUT_NAME
@@ -2617,7 +2842,10 @@ def run_reports(args) -> bool:
         warn(message)
 
     if not contexts:
-        log("\n找不到任何可處理的 Excel。請把檔案放入 input/AVTC 或 input/RAKEN。")
+        log(
+            "\n找不到任何可處理的 Excel。AVTC 請將檔案放入 "
+            "input/AVTC/DPS_PP 或 input/AVTC/CTB；RAKEN 請放入 input/RAKEN。"
+        )
         return False
 
     log("本次處理資料夾：")
@@ -2630,6 +2858,14 @@ def run_reports(args) -> bool:
 
     tasks = []
     for context in contexts:
+        avtc_ctb_only = (
+            context.name.casefold() == "avtc"
+            and getattr(args, "avtc_mode", "dps-pp") == "ctb"
+        )
+        if avtc_ctb_only:
+            if not args.skip_ctb:
+                tasks.append((context, "CTB", run_ctb_report))
+            continue
         if not args.skip_dps:
             tasks.append((context, "DPS", run_dps_report))
         if not args.skip_pp:
@@ -2647,7 +2883,15 @@ def run_reports(args) -> bool:
     dps_pp_cutoff_by_context: dict[str, dt.date] = {}
     with Progress(total=sum(progress_steps_for_runner(runner) for _context, _name, runner in tasks)) as progress:
         for context, _name, runner in tasks:
-            if runner is run_ctb_report and not success_by_context_kind.get((context.name, "DPS+PP")):
+            needs_dps_pp_gate = not (
+                context.name.casefold() == "avtc"
+                and getattr(args, "avtc_mode", "dps-pp") == "ctb"
+            )
+            if (
+                runner is run_ctb_report
+                and needs_dps_pp_gate
+                and not success_by_context_kind.get((context.name, "DPS+PP"))
+            ):
                 if progress is not None:
                     progress.step(f"{context.label} CTB: 檢查來源")
                     progress.step(f"{context.label} CTB: 略過報表")
@@ -2702,9 +2946,10 @@ def run_reports(args) -> bool:
     return success and not failed
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None, *, gui_mode: bool = False) -> int:
     root = project_root()
-    args = build_parser(root).parse_args()
+    args = build_parser(root).parse_args(argv)
+    args.gui_mode = gui_mode
     set_log_quiet(args.quiet)
     pause_after_run = is_frozen_app() and not args.no_pause
 
@@ -2726,6 +2971,19 @@ def main() -> int:
                 print("使用者取消本次執行。", flush=True)
                 return 0
             args.customer_scope = selected_scope
+        if should_prompt_avtc_mode(args):
+            if is_frozen_app() and sys.platform.startswith("win"):
+                selected_mode = select_avtc_mode_dialog()
+            else:
+                selected_mode = select_avtc_mode_cli()
+            if selected_mode is None:
+                print("使用者取消本次執行。", flush=True)
+                return 0
+            args.avtc_mode = selected_mode
+        elif args.avtc_mode is None:
+            # Keep existing non-interactive commands compatible: AVTC without
+            # an explicit mode continues to mean the DPS+PP workflow.
+            args.avtc_mode = "dps-pp"
         apply_raken_dps_pp_weeks_selection(args)
         ok = run_reports(args)
         return 0 if ok else 1

@@ -12,7 +12,7 @@ import tempfile
 from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from openpyxl.utils import get_column_letter
 
@@ -77,11 +77,50 @@ class CtbEtaConfigEntry:
 _LOG_QUIET = False
 _LOG_FILES = []
 _PROGRESS_BAR = None
+_RUNTIME_LOG_CALLBACK: Callable[[str], None] | None = None
+_RUNTIME_PROGRESS_CALLBACK: Callable[[str, int, int], None] | None = None
 
 
 def set_log_quiet(enabled: bool) -> None:
     global _LOG_QUIET
     _LOG_QUIET = enabled
+
+
+def set_runtime_callbacks(
+    *,
+    log_callback: Callable[[str], None] | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> None:
+    """Send runtime messages to an optional desktop interface.
+
+    The callbacks are deliberately kept in this small shared module so the
+    existing report runners can continue to work unchanged from a terminal.
+    GUI callbacks should only enqueue the values; they must not touch Tk
+    widgets from the worker thread.
+    """
+    global _RUNTIME_LOG_CALLBACK, _RUNTIME_PROGRESS_CALLBACK
+    _RUNTIME_LOG_CALLBACK = log_callback
+    _RUNTIME_PROGRESS_CALLBACK = progress_callback
+
+
+def _send_runtime_log(message: str) -> None:
+    callback = _RUNTIME_LOG_CALLBACK
+    if callback is None:
+        return
+    try:
+        callback(message)
+    except Exception:  # pragma: no cover - a UI callback must not stop a report run
+        return
+
+
+def _send_runtime_progress(label: str, current: int, total: int) -> None:
+    callback = _RUNTIME_PROGRESS_CALLBACK
+    if callback is None:
+        return
+    try:
+        callback(label, current, total)
+    except Exception:  # pragma: no cover - a UI callback must not stop a report run
+        return
 
 
 def log(message: str = "") -> None:
@@ -90,6 +129,7 @@ def log(message: str = "") -> None:
             _PROGRESS_BAR.write(message)
         else:
             print(message, flush=True)
+    _send_runtime_log(message)
     for log_file in _LOG_FILES:
         log_file.write(message + "\n")
         log_file.flush()
@@ -101,6 +141,7 @@ def warn(message: str) -> None:
         _PROGRESS_BAR.write(text, file=sys.stderr)
     else:
         print(text, file=sys.stderr, flush=True)
+    _send_runtime_log(text)
     for log_file in _LOG_FILES:
         log_file.write(text + "\n")
         log_file.flush()
@@ -110,10 +151,18 @@ class Progress:
     def __init__(self, total: int):
         self.total = total
         self.bar = None
+        self.current = 0
 
     def __enter__(self):
         global _PROGRESS_BAR
-        if tqdm is not None and not _LOG_QUIET and self.total > 0 and sys.stdout.isatty():
+        _send_runtime_progress("", 0, self.total)
+        if (
+            _RUNTIME_PROGRESS_CALLBACK is None
+            and tqdm is not None
+            and not _LOG_QUIET
+            and self.total > 0
+            and sys.stdout.isatty()
+        ):
             self.bar = tqdm(
                 total=self.total,
                 desc="Buyer Reports",
@@ -125,6 +174,8 @@ class Progress:
         return self
 
     def step(self, label: str) -> None:
+        self.current += 1
+        _send_runtime_progress(label, self.current, self.total)
         if self.bar is not None:
             self.bar.set_description_str(label)
             self.bar.update(1)

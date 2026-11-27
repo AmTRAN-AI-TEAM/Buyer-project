@@ -7,6 +7,10 @@ output/AVTC/*
 output/RAKEN/*
 !output/AVTC/.gitkeep
 !output/RAKEN/.gitkeep
+!output/AVTC/CTB/
+!output/AVTC/DPS_PP/
+!output/AVTC/CTB/.gitkeep
+!output/AVTC/DPS_PP/.gitkeep
 
 # Python
 __pycache__/
