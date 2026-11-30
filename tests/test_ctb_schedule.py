@@ -4,7 +4,7 @@ import datetime as dt
 import unittest
 
 from buyer_reports.ctb_models import Period
-from buyer_reports.ctb_schedule import avtc_eta_schedule_for_template_rows
+from buyer_reports.ctb_schedule import avtc_eta_lead_days, avtc_eta_schedule_for_template_rows
 
 
 def _periods() -> list[Period]:
@@ -30,6 +30,13 @@ def _periods() -> list[Period]:
 
 
 class AvtcEtaScheduleTests(unittest.TestCase):
+    def test_avtc_category_aliases(self) -> None:
+        self.assertEqual(avtc_eta_lead_days("PD2"), 28)
+        self.assertEqual(avtc_eta_lead_days("PD2&SET"), 28)
+        self.assertEqual(avtc_eta_lead_days("SET/AV BAR"), 14)
+        self.assertEqual(avtc_eta_lead_days("JIT"), 7)
+        self.assertIsNone(avtc_eta_lead_days("呆料"))
+
     def test_first_negative_balance_is_back_scheduled_to_set(self) -> None:
         schedules = avtc_eta_schedule_for_template_rows(
             _periods(),

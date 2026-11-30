@@ -123,6 +123,26 @@ def _avtc_eta_type_key(value: Any) -> str:
     return "" if value is None else str(value).strip().casefold()
 
 
+def avtc_eta_lead_days(value: Any) -> int | None:
+    """Map an AVTC CTB category to its scheduling lead time.
+
+    Some buyer CTB files use ``PD2`` or combined labels instead of the
+    standard ``SMT`` / ``SET`` / ``JIT`` values.  PD2 is handled as SMT,
+    including labels such as ``PD2&SET``.  ``AV BAR`` is a SET item.  Values
+    that do not identify one of these categories are intentionally ignored.
+    """
+    key = _avtc_eta_type_key(value)
+    if not key:
+        return None
+    if "smt" in key or "pd2" in key:
+        return AVTC_ETA_LEAD_DAYS["smt"]
+    if "jit" in key:
+        return AVTC_ETA_LEAD_DAYS["jit"]
+    if "set" in key or "av bar" in key:
+        return AVTC_ETA_LEAD_DAYS["set"]
+    return None
+
+
 def avtc_eta_schedule_for_template_rows(
     periods: Sequence[Period],
     eta_rows: Sequence[tuple[int, str, str]],
@@ -156,7 +176,7 @@ def avtc_eta_schedule_for_template_rows(
     for row_idx, key, eta_type in eta_rows:
         if not str(key).strip():
             continue
-        candidate_days = AVTC_ETA_LEAD_DAYS.get(_avtc_eta_type_key(eta_type))
+        candidate_days = avtc_eta_lead_days(eta_type)
         if candidate_days is not None:
             target_row = row_idx
             lead_days = candidate_days

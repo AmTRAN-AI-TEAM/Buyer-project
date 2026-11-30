@@ -7,7 +7,7 @@ import posixpath
 import re
 import tempfile
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -44,6 +44,7 @@ from .ctb_models import (
     ShortageRecord,
 )
 from .ctb_schedule import (
+    avtc_eta_lead_days,
     avtc_eta_schedule_for_template_rows,
     eta_schedule_for_records,
     period_index_for_date,
@@ -414,6 +415,183 @@ def workbook_is_fixed_avtc_template(path: Path) -> bool:
         wb.close()
 
 
+def _flexible_ctb_row_type(value: Any) -> str:
+    """Normalize the row labels used by non-1123 AVTC CTB files."""
+    text = _cell_text(value).casefold()
+    if text == "po balance" or text.startswith("po balance "):
+        return ""
+    if text == "demand" or text.startswith("demand "):
+        return "demand"
+    if text == "eta":
+        return "eta"
+    if text == "other":
+        return "other"
+    if text == "balance" or text.startswith("balance "):
+        return "balance"
+    return ""
+
+
+def _header_text(value: Any) -> str:
+    return _cell_text(value).casefold().replace("_", " ")
+
+
+def _header_column(
+    rows: Sequence[Sequence[Any]],
+    *,
+    exact: Sequence[str] = (),
+    contains: Sequence[str] = (),
+    max_col: int,
+) -> int | None:
+    exact_keys = {_header_text(value) for value in exact}
+    contains_keys = tuple(_header_text(value) for value in contains)
+    for row in rows:
+        for index, value in enumerate(row[:max_col], start=1):
+            text = _header_text(value)
+            if text in exact_keys:
+                return index
+    for row in rows:
+        for index, value in enumerate(row[:max_col], start=1):
+            text = _header_text(value)
+            if text and any(key in text for key in contains_keys):
+                return index
+    return None
+
+
+def _detect_flexible_avtc_layout(ws) -> dict[str, Any] | None:
+    """Detect the small set of columns needed by alternate AVTC CTB layouts.
+
+    The buyer-provided CTB files are not all the fixed 1123 layout.  They do,
+    however, share a date header row, a category column, a row-type column and
+    the four rows needed for scheduling.  This detector deliberately ignores
+    the rest of the workbook.
+    """
+    max_header_row = min(ws.max_row, 10)
+    header_rows: list[list[Any]] = []
+    best_date_row = None
+    best_date_cols: list[int] = []
+    for row_number, row in enumerate(
+        ws.iter_rows(min_row=1, max_row=max_header_row, values_only=True),
+        start=1,
+    ):
+        values = list(row)
+        header_rows.append(values)
+        date_cols = [
+            index
+            for index, value in enumerate(values, start=1)
+            if _parse_date(value) is not None
+        ]
+        if len(date_cols) > len(best_date_cols):
+            best_date_row = row_number
+            best_date_cols = date_cols
+
+    if best_date_row is None or len(best_date_cols) < 3:
+        return None
+    period_start_col = min(best_date_cols)
+    period_end_col = max(best_date_cols)
+    scan_max_col = max(period_start_col - 1, 1)
+
+    data_rows: list[list[Any]] = []
+    for row in ws.iter_rows(
+        min_row=best_date_row + 1,
+        max_col=scan_max_col,
+        values_only=True,
+    ):
+        data_rows.append(list(row))
+
+    row_type_counts = [0] * scan_max_col
+    category_counts = [0] * scan_max_col
+    for row in data_rows:
+        for index, value in enumerate(row[:scan_max_col]):
+            if _flexible_ctb_row_type(value):
+                row_type_counts[index] += 1
+            if avtc_eta_lead_days(value) is not None:
+                category_counts[index] += 1
+
+    row_type_col = (
+        max(range(scan_max_col), key=row_type_counts.__getitem__) + 1
+        if max(row_type_counts, default=0) > 0
+        else None
+    )
+    category_col = _header_column(
+        header_rows,
+        contains=("SMT", "JIT"),
+        max_col=scan_max_col,
+    )
+    if category_col is None and max(category_counts, default=0) > 0:
+        category_col = max(range(scan_max_col), key=category_counts.__getitem__) + 1
+
+    part_col = _header_column(
+        header_rows,
+        exact=("Part number", "Item", "Part No", "料号"),
+        contains=("part number", "part no", "item", "料号"),
+        max_col=scan_max_col,
+    )
+    model_col = _header_column(
+        header_rows,
+        exact=("Model",),
+        contains=("model",),
+        max_col=scan_max_col,
+    )
+    vendor_col = _header_column(
+        header_rows,
+        exact=("Vendor", "厂商"),
+        contains=("vendor", "厂商"),
+        max_col=scan_max_col,
+    )
+    po_col = _header_column(
+        header_rows,
+        exact=("PO", "Open PO", "PO Remain"),
+        contains=("open po", "po remain", "po"),
+        max_col=scan_max_col,
+    )
+
+    row_type_values = Counter(
+        _flexible_ctb_row_type(row[row_type_col - 1])
+        for row in data_rows
+        if row_type_col is not None and len(row) >= row_type_col
+    )
+    required_types = {"demand", "eta", "other", "balance"}
+    if (
+        row_type_col is None
+        or category_col is None
+        or not required_types.issubset(row_type_values)
+    ):
+        return None
+
+    return {
+        "sheet_name": ws.title,
+        "date_header_row": best_date_row,
+        "period_columns": tuple(best_date_cols),
+        "period_start_col": period_start_col,
+        "period_end_col": period_end_col,
+        "row_type_col": row_type_col,
+        "category_col": category_col,
+        "part_col": part_col,
+        "model_col": model_col or part_col,
+        "vendor_col": vendor_col,
+        "po_col": po_col,
+        "row_type_counts": dict(row_type_values),
+    }
+
+
+def workbook_is_flexible_avtc_template(path: Path) -> bool:
+    if not workbook_is_ctb_template(path):
+        return False
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    except Exception:  # noqa: BLE001 - caller treats unreadable files as non-candidates
+        return False
+    try:
+        sheet_name = _ctb_template_sheet_name(wb)
+        return sheet_name is not None and _detect_flexible_avtc_layout(wb[sheet_name]) is not None
+    finally:
+        wb.close()
+
+
+def workbook_is_avtc_schedulable_template(path: Path) -> bool:
+    return workbook_is_fixed_avtc_template(path) or workbook_is_flexible_avtc_template(path)
+
+
 def workbook_has_any_ctb_sheet(path: Path) -> bool:
     try:
         wb = load_workbook(path, read_only=True, data_only=True)
@@ -489,7 +667,7 @@ def find_optional_ctb_template_workbook(input_dir: Path) -> Path | None:
     candidates = [
         path
         for path in input_dir.glob("*.xlsx")
-        if workbook_is_fixed_avtc_template(path)
+        if workbook_is_avtc_schedulable_template(path)
     ]
     if not candidates:
         return None
@@ -1923,7 +2101,7 @@ def write_ctb_from_template(
         formula_wb.close()
 
 
-def generate_avtc_ctb_from_template(
+def _generate_fixed_avtc_ctb_from_template(
     template_path: Path,
     output_path: Path,
     eta_output_path: Path | None = None,
@@ -2158,6 +2336,302 @@ def generate_avtc_ctb_from_template(
         "eta_report_periods": eta_info["periods"],
         "output": output_path,
     }
+
+
+def _flexible_template_periods(ws, layout: Mapping[str, Any]) -> list[tuple[int, Period]]:
+    date_row = int(layout["date_header_row"])
+    periods: list[tuple[int, Period]] = []
+    for col in layout["period_columns"]:
+        start = _parse_date(ws.cell(date_row, col).value)
+        if start is None:
+            continue
+
+        def header(offset: int) -> str:
+            row = date_row + offset
+            if row < 1:
+                return ""
+            value = ws.cell(row, col).value
+            return "" if value is None else str(value)
+
+        periods.append(
+            (
+                col,
+                Period(
+                    label=start.isoformat(),
+                    start=start,
+                    header1=header(-3),
+                    header2=header(-2),
+                    header3=header(-1) or start.strftime("%a"),
+                    header4=start.isoformat(),
+                    source_col=col,
+                ),
+            )
+        )
+    return periods
+
+
+def _flexible_group_rows(ws, layout: Mapping[str, Any]) -> list[list[int]]:
+    row_type_col = int(layout["row_type_col"])
+    first_row = int(layout["date_header_row"]) + 1
+    starts = [
+        row
+        for row in range(first_row, ws.max_row + 1)
+        if _flexible_ctb_row_type(ws.cell(row, row_type_col).value) == "demand"
+    ]
+    return [
+        list(range(start, starts[index + 1] if index + 1 < len(starts) else ws.max_row + 1))
+        for index, start in enumerate(starts)
+    ]
+
+
+def _flexible_value_vector(ws, rows: Sequence[int], period_columns: Sequence[tuple[int, Period]]) -> list[float]:
+    return [
+        sum(numeric(ws.cell(row, col).value) for row in rows)
+        for col, _period in period_columns
+    ]
+
+
+def _flexible_eta_schedule(
+    periods: Sequence[Period],
+    demand: Sequence[float],
+    other: Sequence[float],
+    initial_balance: float,
+    category: str,
+    eta_rows: Sequence[int],
+) -> dict[int, list[float]]:
+    schedules = {row: [0.0] * len(periods) for row in eta_rows}
+    if not periods or not eta_rows:
+        return schedules
+
+    balances = [numeric(initial_balance)]
+    for index in range(1, len(periods)):
+        previous = balances[-1]
+        demand_value = demand[index] if index < len(demand) else 0.0
+        other_value = other[index] if index < len(other) else 0.0
+        balances.append(previous - demand_value - other_value)
+
+    negative_index = next(
+        (index for index, balance in enumerate(balances) if balance < 0),
+        None,
+    )
+    lead_days = avtc_eta_lead_days(category)
+    if negative_index is None or lead_days is None:
+        return schedules
+
+    shortage_date = periods[negative_index].start
+    if shortage_date is None:
+        return schedules
+    target_index = period_index_for_date(
+        periods,
+        shortage_date - dt.timedelta(days=lead_days),
+    )
+    if target_index is None:
+        return schedules
+    schedules[eta_rows[0]][target_index] = clean_number(abs(balances[negative_index]))
+    return schedules
+
+
+def _generate_flexible_avtc_ctb_from_template(
+    template_path: Path,
+    output_path: Path,
+    eta_output_path: Path | None = None,
+    *,
+    eta_progress_callback: Callable[[], None] | None = None,
+) -> dict:
+    """Schedule alternate buyer CTB layouts using only their core rows."""
+    values_wb = load_workbook(template_path, data_only=True, keep_links=False)
+    formula_wb = load_workbook(template_path, data_only=False, keep_links=False)
+    try:
+        sheet_name = _ctb_template_sheet_name(values_wb)
+        formula_name = _ctb_template_sheet_name(formula_wb)
+        if sheet_name is None or formula_name is None:
+            raise SystemExit(f"{template_path.name} 內找不到 CTB 工作表")
+        values_ws = values_wb[sheet_name]
+        formula_ws = formula_wb[formula_name]
+        layout = _detect_flexible_avtc_layout(values_ws)
+        if layout is None:
+            raise SystemExit(f"{template_path.name} 找不到可排程的 CTB 核心欄位")
+
+        period_columns = _flexible_template_periods(values_ws, layout)
+        if not period_columns:
+            raise SystemExit(f"{template_path.name} 找不到日期期間欄")
+        periods = [period for _col, period in period_columns]
+        row_type_col = int(layout["row_type_col"])
+        category_col = int(layout["category_col"])
+        part_col = layout.get("part_col")
+        if part_col is not None:
+            part_col = int(part_col)
+        model_col = layout.get("model_col")
+        if model_col is not None:
+            model_col = int(model_col)
+        vendor_col = layout.get("vendor_col")
+        po_col = layout.get("po_col")
+        template_parts: set[str] = set()
+        eta_report_rows: list[EtaReportRow] = []
+        demand_rows = eta_rows = other_rows = balance_rows = 0
+        scheduled_groups = 0
+        skipped_categories: Counter[str] = Counter()
+
+        formula_wb.active = formula_wb.index(formula_ws)
+        for group_rows in _flexible_group_rows(values_ws, layout):
+            demand_row_indices = [
+                row
+                for row in group_rows
+                if _flexible_ctb_row_type(values_ws.cell(row, row_type_col).value) == "demand"
+            ]
+            eta_row_indices = [
+                row
+                for row in group_rows
+                if _flexible_ctb_row_type(values_ws.cell(row, row_type_col).value) == "eta"
+            ]
+            other_row_indices = [
+                row
+                for row in group_rows
+                if _flexible_ctb_row_type(values_ws.cell(row, row_type_col).value) == "other"
+            ]
+            balance_row_indices = [
+                row
+                for row in group_rows
+                if _flexible_ctb_row_type(values_ws.cell(row, row_type_col).value) == "balance"
+            ]
+            if not demand_row_indices:
+                continue
+
+            part_no = (
+                normalize_part_number(values_ws.cell(group_rows[0], part_col).value)
+                if part_col is not None
+                else ""
+            )
+            if part_no:
+                template_parts.add(part_no)
+            category = ""
+            for row in group_rows:
+                value = _cell_text(values_ws.cell(row, category_col).value)
+                if value:
+                    category = value
+                    break
+
+            demand_values = _flexible_value_vector(values_ws, demand_row_indices, period_columns)
+            other_values = _flexible_value_vector(values_ws, other_row_indices, period_columns)
+            initial_balance = 0.0
+            if balance_row_indices:
+                initial_balance = numeric(values_ws.cell(balance_row_indices[0], period_columns[0][0]).value)
+            schedules = _flexible_eta_schedule(
+                periods,
+                demand_values,
+                other_values,
+                initial_balance,
+                category,
+                eta_row_indices,
+            )
+            if eta_row_indices and avtc_eta_lead_days(category) is None:
+                skipped_categories[category or "(空白)"] += 1
+            elif any(any(values) for values in schedules.values()):
+                scheduled_groups += 1
+
+            for row in eta_row_indices:
+                for col, _period in period_columns:
+                    formula_ws.cell(row, col).value = None
+                schedule = schedules.get(row, [0.0] * len(periods))
+                for index, (col, _period) in enumerate(period_columns):
+                    value = schedule[index] if index < len(schedule) else 0.0
+                    if value:
+                        write_number_cell(formula_ws.cell(row, col), clean_number(value))
+
+                part_value = (
+                    _cell_text(values_ws.cell(row, part_col).value)
+                    if part_col is not None
+                    else ""
+                ) or part_no
+                po_remain = numeric(values_ws.cell(row, po_col).value) if po_col else 0.0
+                model = (
+                    _cell_text(values_ws.cell(row, model_col).value)
+                    if model_col is not None
+                    else ""
+                )
+                vendor = _cell_text(values_ws.cell(row, vendor_col).value) if vendor_col else ""
+                if part_value or po_remain or any(schedule):
+                    eta_report_rows.append(
+                        EtaReportRow(
+                            model=model,
+                            part_no=part_value,
+                            po_remain=po_remain,
+                            vendor=vendor,
+                            eta=schedule,
+                        )
+                    )
+
+            demand_rows += len(demand_row_indices)
+            eta_rows += len(eta_row_indices)
+            other_rows += len(other_row_indices)
+            balance_rows += len(balance_row_indices)
+
+        _enable_formula_recalculation(formula_wb)
+        unhide_workbook_columns(formula_wb)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        formula_wb.save(output_path)
+
+        eta_info: dict[str, int | Path | None] = {
+            "output": None,
+            "rows": 0,
+            "periods": 0,
+        }
+        if eta_output_path is not None:
+            if eta_progress_callback is not None:
+                eta_progress_callback()
+            eta_info = write_eta_report(eta_output_path, periods, eta_report_rows)
+    finally:
+        values_wb.close()
+        formula_wb.close()
+
+    return {
+        "mode": "flexible-template",
+        "parts": len(template_parts),
+        "demand_rows": demand_rows,
+        "eta_rows": eta_rows,
+        "other_rows": other_rows,
+        "balance_rows": balance_rows,
+        "periods": len(periods),
+        "template_rows": values_ws.max_row,
+        "template_source": template_path,
+        "template_sheet": sheet_name,
+        "eta_periods": tuple(periods),
+        "eta_output": eta_info["output"],
+        "eta_report_rows": eta_info["rows"],
+        "eta_report_periods": eta_info["periods"],
+        "scheduled_groups": scheduled_groups,
+        "skipped_categories": dict(skipped_categories),
+        "layout": layout,
+        "output": output_path,
+    }
+
+
+def generate_avtc_ctb_from_template(
+    template_path: Path,
+    output_path: Path,
+    eta_output_path: Path | None = None,
+    *,
+    eta_progress_callback: Callable[[], None] | None = None,
+) -> dict:
+    """Schedule either the fixed 1123 layout or a compatible CTB core layout."""
+    if workbook_is_fixed_avtc_template(template_path):
+        return _generate_fixed_avtc_ctb_from_template(
+            template_path,
+            output_path,
+            eta_output_path,
+            eta_progress_callback=eta_progress_callback,
+        )
+    if workbook_is_flexible_avtc_template(template_path):
+        return _generate_flexible_avtc_ctb_from_template(
+            template_path,
+            output_path,
+            eta_output_path,
+            eta_progress_callback=eta_progress_callback,
+        )
+    raise SystemExit(
+        "AVTC CTB 找不到可排程版型：需有 CTB 工作表、日期期間欄、類別欄，"
+        "以及 Demand/ETA/Other/Balance 列。"
+    )
 
 
 def generate_ctb(
