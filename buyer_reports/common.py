@@ -23,6 +23,7 @@ from .runtime import (
     path_is_under,
     prevent_temp_execution,
     project_root,
+    resource_root,
     running_from_windows_temp,
     set_log_quiet,
     set_runtime_callbacks,

@@ -2724,7 +2724,10 @@ def main(argv: Sequence[str] | None = None, *, gui_mode: bool = False) -> int:
     args = build_parser(root).parse_args(argv)
     args.gui_mode = gui_mode
     set_log_quiet(args.quiet)
-    pause_after_run = is_frozen_app() and not args.no_pause
+    # The desktop GUI owns the completion screen.  A windowed PyInstaller
+    # process has no stdin, so waiting for Enter after the GUI worker finishes
+    # turns a successful report into ``input(): lost sys.stdin``.
+    pause_after_run = is_frozen_app() and not args.no_pause and not gui_mode
 
     try:
         prevent_temp_execution()

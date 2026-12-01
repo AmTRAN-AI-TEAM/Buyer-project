@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Iterable
 
 from . import runner
-from .common import project_root, set_runtime_callbacks
+from .common import project_root, resource_root, set_runtime_callbacks
 from .source_check import SourceCheck, check_sources
 
 try:
@@ -85,8 +85,12 @@ class BuyerReportsApp:
     def _build_background(self) -> None:
         self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=PANEL)
         self.canvas.pack(fill="both", expand=True)
-        image_path = self.project / "assets" / "app_background.png"
-        if Image is not None and image_path.is_file():
+        image_paths = (
+            resource_root() / "assets" / "app_background.png",
+            self.project / "assets" / "app_background.png",
+        )
+        image_path = next((path for path in image_paths if path.is_file()), None)
+        if Image is not None and image_path is not None:
             self._background_original = Image.open(image_path).convert("RGB")
         self.root.bind("<Configure>", self._resize_background, add="+")
         self._resize_background()
@@ -112,19 +116,20 @@ class BuyerReportsApp:
         self.content.columnconfigure(0, weight=1)
         anchor = "center" if centered else "w"
         sticky = "ew" if centered else "w"
-        tk.Label(self.content, text=step, bg=PANEL, fg=GOLD, font=("Microsoft JhengHei UI", 10, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=0, column=0, sticky=sticky, padx=36, pady=(24, 2))
-        tk.Label(self.content, text=title, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 24, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=1, column=0, sticky=sticky, padx=36)
+        if step:
+            tk.Label(self.content, text=step, bg=PANEL, fg=GOLD, font=("Microsoft JhengHei UI", 12, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=0, column=0, sticky=sticky, padx=36, pady=(24, 2))
+        tk.Label(self.content, text=title, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 30, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=1, column=0, sticky=sticky, padx=36, pady=(24, 0) if not step else 0)
         if subtitle:
-            tk.Label(self.content, text=subtitle, bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 11), anchor=anchor, justify="center" if centered else "left", wraplength=900).grid(row=2, column=0, sticky=sticky, padx=36, pady=(5, 14))
+            tk.Label(self.content, text=subtitle, bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 13), anchor=anchor, justify="center" if centered else "left", wraplength=900).grid(row=2, column=0, sticky=sticky, padx=36, pady=(5, 14))
 
     def _show_welcome(self) -> None:
         self._clear_content()
-        self._header("CTB排程整理器", "CTB排程整理器", "CTB排程整理器", centered=True)
+        self._header("", "CTB排程整理器", centered=True)
         body = tk.Frame(self.content, bg=PANEL)
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(18, 0))
         self.content.rowconfigure(3, weight=1)
-        tk.Label(body, text="請將 Excel 拖入下一步的輸入區，或先放入對應的 input 資料夾。", bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 13), justify="left").pack(anchor="w", pady=(22, 20))
-        tk.Button(body, text="開始使用", command=self._show_customer, width=24, height=2, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 12, "bold"), cursor="hand2").pack(anchor="w", pady=(8, 0))
+        tk.Label(body, text="請將 Excel 拖入下一步的輸入區，或先放入對應的 input 資料夾。", bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 16), justify="center").pack(anchor="center", pady=(22, 20))
+        tk.Button(body, text="開始使用", command=self._show_customer, width=26, height=2, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 14, "bold"), cursor="hand2").pack(anchor="center", pady=(8, 0))
 
     def _show_customer(self) -> None:
         self._clear_content()
@@ -133,11 +138,12 @@ class BuyerReportsApp:
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(12, 0))
         self.content.rowconfigure(3, weight=1)
         for col, (label, value, desc) in enumerate((("AVTC", "AVTC", "DPS+PP 報表或 CTB 排程"), ("RAKEN", "RAKEN", "沿用 RAKEN 既有報表流程"))):
+            body.columnconfigure(col, weight=1)
             card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
-            card.grid(row=0, column=col, padx=(0, 20), ipadx=24, ipady=16, sticky="nw")
-            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 18, "bold")).pack(padx=24, pady=(10, 4))
-            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, font=("Microsoft JhengHei UI", 10)).pack(padx=24, pady=(0, 12))
-            tk.Button(card, text="選擇", command=lambda selected=value: self._choose_customer(selected), width=16, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 11, "bold"), cursor="hand2").pack(pady=(0, 10))
+            card.grid(row=0, column=col, padx=10, ipadx=30, ipady=20, sticky="n")
+            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 22, "bold")).pack(padx=28, pady=(12, 6))
+            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, font=("Microsoft JhengHei UI", 12)).pack(padx=28, pady=(0, 14))
+            tk.Button(card, text="選擇", command=lambda selected=value: self._choose_customer(selected), width=18, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 13, "bold"), cursor="hand2").pack(pady=(0, 12))
 
     def _choose_customer(self, customer: str) -> None:
         self.customer = customer
@@ -154,11 +160,12 @@ class BuyerReportsApp:
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(8, 0))
         self.content.rowconfigure(3, weight=1)
         for col, (label, value, desc) in enumerate((("整理DPS+PP", "dps-pp", "輸入 DPS、PP 原始檔，產出三份 DPS / PP 報表。"), ("整理CTB排程", "ctb", "輸入 CTB 排程原檔，產出 CTB.xlsx 與 ETA.xlsx。"))):
+            body.columnconfigure(col, weight=1)
             card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
-            card.grid(row=0, column=col, padx=(0, 18), ipadx=18, ipady=16, sticky="nw")
-            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 16, "bold")).pack(padx=22, pady=(10, 6))
-            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, justify="left", wraplength=270, font=("Microsoft JhengHei UI", 10)).pack(padx=22, pady=(0, 14))
-            tk.Button(card, text="選擇並檢查輸入", command=lambda selected=value: self._choose_mode(selected), width=20, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"), cursor="hand2").pack(pady=(0, 10))
+            card.grid(row=0, column=col, padx=10, ipadx=24, ipady=20, sticky="n")
+            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 20, "bold")).pack(padx=26, pady=(12, 8))
+            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, justify="left", wraplength=310, font=("Microsoft JhengHei UI", 12)).pack(padx=26, pady=(0, 16))
+            tk.Button(card, text="選擇並檢查輸入", command=lambda selected=value: self._choose_mode(selected), width=22, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 12, "bold"), cursor="hand2").pack(pady=(0, 12))
 
     def _choose_mode(self, mode: str) -> None:
         self.mode = mode
@@ -203,11 +210,13 @@ class BuyerReportsApp:
         self._render_checks(())
         actions = tk.Frame(self.content, bg=PANEL)
         actions.grid(row=6, column=0, sticky="ew", padx=36, pady=(10, 20))
-        tk.Button(actions, text="返回上一步", command=self._back, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
-        self.rescan_button = tk.Button(actions, text="重新檢查", command=self._start_source_check, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
+        button_bar = tk.Frame(actions, bg=PANEL)
+        button_bar.pack(anchor="center")
+        tk.Button(button_bar, text="返回上一步", command=self._back, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
+        self.rescan_button = tk.Button(button_bar, text="重新檢查", command=self._start_source_check, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
         self.rescan_button.pack(side="left", padx=(8, 0))
-        self.start_button = tk.Button(actions, text="確認無誤，開始執行", command=self._start, width=24, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", state="disabled", font=("Microsoft JhengHei UI", 10, "bold"))
-        self.start_button.pack(side="right")
+        self.start_button = tk.Button(button_bar, text="確認無誤，開始執行", command=self._start, width=24, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", state="disabled", font=("Microsoft JhengHei UI", 10, "bold"))
+        self.start_button.pack(side="left", padx=(8, 0))
         self._start_source_check()
 
     def _register_drop_target(self, widget: tk.Widget) -> None:
@@ -367,7 +376,7 @@ class BuyerReportsApp:
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(20, 0))
         tk.Label(body, text=text, bg=PANEL, fg=color, font=("Microsoft JhengHei UI", 11), justify="left", wraplength=850).pack(anchor="w", pady=(0, 18))
         actions = tk.Frame(body, bg=PANEL)
-        actions.pack(anchor="w")
+        actions.pack(anchor="center")
         tk.Button(actions, text="開啟 output", command=self._open_output, width=16, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
         tk.Button(actions, text="回到首頁", command=self._show_welcome, width=16, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left", padx=(8, 0))
 

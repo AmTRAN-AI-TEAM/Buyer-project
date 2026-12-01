@@ -136,6 +136,22 @@ def project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def resource_root() -> Path:
+    """Return the root used for bundled read-only resources.
+
+    In recent PyInstaller onedir builds, data files are placed below the
+    executable's ``_internal`` directory and exposed through ``sys._MEIPASS``.
+    User-managed files such as ``input`` and ``output`` intentionally continue
+    to use :func:`project_root`.
+    """
+    if is_frozen_app():
+        bundled_root = getattr(sys, "_MEIPASS", None)
+        if bundled_root:
+            return Path(bundled_root).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
 def running_from_windows_temp() -> bool:
     if not is_frozen_app() or not sys.platform.startswith("win"):
         return False
@@ -228,5 +244,5 @@ def pause_for_windows_exe(enabled: bool) -> None:
         return
     try:
         input("\n按 Enter 關閉視窗...")
-    except EOFError:
+    except (EOFError, OSError, RuntimeError):
         pass

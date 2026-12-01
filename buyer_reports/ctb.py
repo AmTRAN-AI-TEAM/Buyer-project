@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import posixpath
 import re
 import tempfile
@@ -1185,6 +1186,41 @@ def _enable_formula_recalculation(wb: Workbook) -> None:
     calc.forceFullCalc = True
 
 
+def _save_ctb_workbook_checked(wb: Workbook, output_path: Path) -> None:
+    """Atomically save a CTB workbook and verify it can be reopened.
+
+    Writing to a temporary XLSX first prevents a failed save from leaving a
+    truncated file at the public output path.  The reopen check catches the
+    most common package/XML failures before the runner reports success.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(
+        f".{output_path.stem}.tmp{output_path.suffix}"
+    )
+    try:
+        if temporary_path.exists():
+            temporary_path.unlink()
+        wb.save(temporary_path)
+        with zipfile.ZipFile(temporary_path) as archive:
+            broken_member = archive.testzip()
+            if broken_member is not None:
+                raise OSError(f"輸出 XLSX 封裝校驗失敗：{broken_member}")
+        check_wb = load_workbook(
+            temporary_path,
+            read_only=True,
+            data_only=False,
+            keep_links=False,
+        )
+        try:
+            tuple(check_wb.sheetnames)
+        finally:
+            check_wb.close()
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _write_header(ws, periods: Sequence[Period]) -> int:
     static_headers = [
         "Category", "model", "Part No", "", "Code", "",
@@ -2311,7 +2347,7 @@ def _generate_fixed_avtc_ctb_from_template(
             _enable_formula_recalculation(formula_wb)
             unhide_workbook_columns(formula_wb)
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            formula_wb.save(output_path)
+            _save_ctb_workbook_checked(formula_wb, output_path)
 
             eta_info: dict[str, int | Path | None] = {
                 "output": None,
@@ -2580,7 +2616,7 @@ def _generate_flexible_avtc_ctb_from_template(
         _enable_formula_recalculation(formula_wb)
         unhide_workbook_columns(formula_wb)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        formula_wb.save(output_path)
+        _save_ctb_workbook_checked(formula_wb, output_path)
 
         eta_info: dict[str, int | Path | None] = {
             "output": None,
@@ -2709,7 +2745,7 @@ def generate_ctb(
         _enable_formula_recalculation(wb)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         unhide_workbook_columns(wb)
-        wb.save(output_path)
+        _save_ctb_workbook_checked(wb, output_path)
     return {
         **stats,
         "dps_pp_source": dps_pp_path,
