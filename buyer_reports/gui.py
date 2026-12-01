@@ -1,345 +1,409 @@
-"""Tkinter desktop launcher for Buyer Reports on Linux and Windows."""
+"""Themed desktop workflow for the Buyer Reports Windows executable."""
 
 from __future__ import annotations
 
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
+from typing import Iterable
 
 from . import runner
 from .common import project_root, set_runtime_callbacks
+from .source_check import SourceCheck, check_sources
+
+try:
+    from PIL import Image, ImageOps, ImageTk
+except ImportError:  # pragma: no cover - Pillow is installed by requirements.txt
+    Image = ImageOps = ImageTk = None
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:  # pragma: no cover - optional on Linux development machines
+    DND_FILES = None
+    TkinterDnD = None
+
+
+NAVY = "#123d63"
+NAVY_DARK = "#0b2c4a"
+GOLD = "#b47a24"
+CREAM = "#fff8ed"
+PANEL = "#f7e5cf"
+PANEL_DARK = "#ead0ad"
+GREEN = "#2f7d54"
+RED = "#b5443d"
+MUTED = "#6f655a"
 
 
 class BuyerReportsApp:
-    """Small desktop workflow around the existing report runner.
+    """Multi-screen desktop wrapper around the existing report runner."""
 
-    Excel processing stays in a worker thread.  Tk widgets are updated only by
-    ``_poll_events`` on the main thread, so a large CTB workbook does not make
-    the window appear frozen.
-    """
-
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Misc, app_root: Path | None = None) -> None:
         self.root = root
-        self.root.title("Buyer Reports 產生器")
-        self.root.geometry("820x700")
-        self.root.minsize(720, 600)
-        self.root.protocol("WM_DELETE_WINDOW", self._close)
-
-        self.project = project_root()
+        self.project = app_root or project_root()
         self.input_root = self.project / "input"
         self.output_root = self.project / "output"
         self.events: queue.Queue[tuple] = queue.Queue()
         self.worker: threading.Thread | None = None
         self.running = False
-        self.selection_widgets: list[ttk.Radiobutton] = []
-        self.refresh_button: ttk.Button | None = None
+        self.customer = ""
+        self.mode = ""
+        self.checks: tuple[SourceCheck, ...] = ()
+        self._background_original = None
+        self._background_photo = None
 
-        self.customer_var = tk.StringVar(value="AVTC")
-        self.avtc_mode_var = tk.StringVar(value="dps-pp")
-        self.source_status_var = tk.StringVar()
-        self.input_path_var = tk.StringVar()
-        self.output_path_var = tk.StringVar()
-        self.stage_var = tk.StringVar(value="請選擇工廠與報表類型")
-
-        self._build_ui()
-        self._update_customer_view()
-        self._refresh_sources()
+        self.root.title("CTB排程整理器")
+        self.root.geometry("1180x760")
+        self.root.minsize(980, 650)
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.configure(bg=PANEL)
+        self._setup_styles()
+        self._build_background()
+        self._show_welcome()
         self.root.after(100, self._poll_events)
 
-    def _build_ui(self) -> None:
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Buyer.Horizontal.TProgressbar",
+            troughcolor="#dfc39d",
+            background=NAVY,
+            bordercolor="#dfc39d",
+            lightcolor=NAVY,
+            darkcolor=NAVY,
+        )
 
-        body = ttk.Frame(self.root, padding=22)
-        body.grid(row=0, column=0, sticky="nsew")
+    def _build_background(self) -> None:
+        self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=PANEL)
+        self.canvas.pack(fill="both", expand=True)
+        image_path = self.project / "assets" / "app_background.png"
+        if Image is not None and image_path.is_file():
+            self._background_original = Image.open(image_path).convert("RGB")
+        self.root.bind("<Configure>", self._resize_background, add="+")
+        self._resize_background()
+        self.content = tk.Frame(self.root, bg=PANEL, bd=0, highlightthickness=0)
+        self.content.place(relx=0.5, rely=0.635, relwidth=0.845, relheight=0.615, anchor="center")
+
+    def _resize_background(self, _event=None) -> None:
+        if self._background_original is None:
+            return
+        width = max(self.root.winfo_width(), 2)
+        height = max(self.root.winfo_height(), 2)
+        image = ImageOps.fit(self._background_original, (width, height), method=Image.Resampling.LANCZOS)
+        self._background_photo = ImageTk.PhotoImage(image)
+        self.canvas.delete("background")
+        self.canvas.create_image(0, 0, anchor="nw", image=self._background_photo, tags="background")
+        self.canvas.tag_lower("background")
+
+    def _clear_content(self) -> None:
+        for child in self.content.winfo_children():
+            child.destroy()
+
+    def _header(self, step: str, title: str, subtitle: str = "", *, centered: bool = False) -> None:
+        self.content.columnconfigure(0, weight=1)
+        anchor = "center" if centered else "w"
+        sticky = "ew" if centered else "w"
+        tk.Label(self.content, text=step, bg=PANEL, fg=GOLD, font=("Microsoft JhengHei UI", 10, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=0, column=0, sticky=sticky, padx=36, pady=(24, 2))
+        tk.Label(self.content, text=title, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 24, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=1, column=0, sticky=sticky, padx=36)
+        if subtitle:
+            tk.Label(self.content, text=subtitle, bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 11), anchor=anchor, justify="center" if centered else "left", wraplength=900).grid(row=2, column=0, sticky=sticky, padx=36, pady=(5, 14))
+
+    def _show_welcome(self) -> None:
+        self._clear_content()
+        self._header("CTB排程整理器", "CTB排程整理器", "CTB排程整理器", centered=True)
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(18, 0))
+        self.content.rowconfigure(3, weight=1)
+        tk.Label(body, text="請將 Excel 拖入下一步的輸入區，或先放入對應的 input 資料夾。", bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 13), justify="left").pack(anchor="w", pady=(22, 20))
+        tk.Button(body, text="開始使用", command=self._show_customer, width=24, height=2, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 12, "bold"), cursor="hand2").pack(anchor="w", pady=(8, 0))
+
+    def _show_customer(self) -> None:
+        self._clear_content()
+        self._header("STEP 01 / 選擇工廠", "請選擇工廠", "選擇後會依工廠顯示對應的輸入檔檢查規則。")
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(12, 0))
+        self.content.rowconfigure(3, weight=1)
+        for col, (label, value, desc) in enumerate((("AVTC", "AVTC", "DPS+PP 報表或 CTB 排程"), ("RAKEN", "RAKEN", "沿用 RAKEN 既有報表流程"))):
+            card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
+            card.grid(row=0, column=col, padx=(0, 20), ipadx=24, ipady=16, sticky="nw")
+            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 18, "bold")).pack(padx=24, pady=(10, 4))
+            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, font=("Microsoft JhengHei UI", 10)).pack(padx=24, pady=(0, 12))
+            tk.Button(card, text="選擇", command=lambda selected=value: self._choose_customer(selected), width=16, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 11, "bold"), cursor="hand2").pack(pady=(0, 10))
+
+    def _choose_customer(self, customer: str) -> None:
+        self.customer = customer
+        if customer == "AVTC":
+            self._show_avtc_mode()
+        else:
+            self.mode = ""
+            self._show_input_check()
+
+    def _show_avtc_mode(self) -> None:
+        self._clear_content()
+        self._header("STEP 02 / AVTC", "請選擇報表類型", "選擇一種流程後，下一步會檢查輸入檔是否符合預期格式。")
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(8, 0))
+        self.content.rowconfigure(3, weight=1)
+        for col, (label, value, desc) in enumerate((("整理DPS+PP", "dps-pp", "輸入 DPS、PP 原始檔，產出三份 DPS / PP 報表。"), ("整理CTB排程", "ctb", "輸入 CTB 排程原檔，產出 CTB.xlsx 與 ETA.xlsx。"))):
+            card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
+            card.grid(row=0, column=col, padx=(0, 18), ipadx=18, ipady=16, sticky="nw")
+            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 16, "bold")).pack(padx=22, pady=(10, 6))
+            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, justify="left", wraplength=270, font=("Microsoft JhengHei UI", 10)).pack(padx=22, pady=(0, 14))
+            tk.Button(card, text="選擇並檢查輸入", command=lambda selected=value: self._choose_mode(selected), width=20, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"), cursor="hand2").pack(pady=(0, 10))
+
+    def _choose_mode(self, mode: str) -> None:
+        self.mode = mode
+        self._show_input_check()
+
+    def _input_folder(self) -> Path:
+        if self.customer == "AVTC":
+            return self.input_root / "AVTC" / ("CTB" if self.mode == "ctb" else "DPS_PP")
+        return self.input_root / "RAKEN"
+
+    def _output_folder(self) -> Path:
+        if self.customer == "AVTC":
+            return self.output_root / "AVTC" / ("CTB" if self.mode == "ctb" else "DPS_PP")
+        return self.output_root / "RAKEN"
+
+    def _show_input_check(self) -> None:
+        self._clear_content()
+        self._header("STEP 03 / 輸入檢查", "確認輸入檔案", "請將excel拖入下方輸入區")
+        paths = tk.Frame(self.content, bg=PANEL)
+        paths.grid(row=3, column=0, sticky="ew", padx=36)
+        paths.columnconfigure(1, weight=1)
+        tk.Label(paths, text="輸入資料夾", bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 10, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(paths, text=str(self._input_folder()), bg=PANEL, fg=NAVY_DARK, font=("Consolas", 10)).grid(row=0, column=1, sticky="w", padx=(12, 0))
+        tk.Label(paths, text="輸出資料夾", bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 10, "bold")).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        tk.Label(paths, text=str(self._output_folder()), bg=PANEL, fg=NAVY_DARK, font=("Consolas", 10)).grid(row=1, column=1, sticky="w", padx=(12, 0), pady=(4, 0))
+
+        zones = tk.Frame(self.content, bg=PANEL)
+        zones.grid(row=4, column=0, sticky="ew", padx=36, pady=(12, 4))
+        zones.columnconfigure(0, weight=1)
+        zone = tk.Frame(zones, bg=CREAM, height=74, highlightthickness=2, highlightbackground=GOLD)
+        zone.grid(row=0, column=0, sticky="ew")
+        zone.grid_propagate(False)
+        label = tk.Label(zone, text="拖放 Excel 檔案到這裡\n\n也可以按一下選取檔案", bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 11, "bold"), cursor="hand2")
+        label.pack(expand=True)
+        for target in (zone, label):
+            self._register_drop_target(target)
+            target.bind("<Button-1>", lambda _event: self._choose_files())
+
+        self.check_frame = tk.Frame(self.content, bg=PANEL)
+        self.check_frame.grid(row=5, column=0, sticky="nsew", padx=36, pady=(6, 0))
+        self.content.rowconfigure(5, weight=1)
+        self._render_checks(())
+        actions = tk.Frame(self.content, bg=PANEL)
+        actions.grid(row=6, column=0, sticky="ew", padx=36, pady=(10, 20))
+        tk.Button(actions, text="返回上一步", command=self._back, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
+        self.rescan_button = tk.Button(actions, text="重新檢查", command=self._start_source_check, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
+        self.rescan_button.pack(side="left", padx=(8, 0))
+        self.start_button = tk.Button(actions, text="確認無誤，開始執行", command=self._start, width=24, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", state="disabled", font=("Microsoft JhengHei UI", 10, "bold"))
+        self.start_button.pack(side="right")
+        self._start_source_check()
+
+    def _register_drop_target(self, widget: tk.Widget) -> None:
+        if DND_FILES is None or not hasattr(widget, "drop_target_register"):
+            return
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", self._on_drop)
+        except tk.TclError:
+            pass
+
+    def _choose_files(self) -> None:
+        paths = filedialog.askopenfilenames(parent=self.root, title="選擇輸入 Excel", filetypes=(("Excel files", "*.xlsx"), ("All files", "*.*")))
+        if paths:
+            self._copy_input_files([Path(path) for path in paths])
+
+    def _on_drop(self, event) -> str:
+        try:
+            paths = [Path(path) for path in self.root.tk.splitlist(event.data)]
+        except tk.TclError:
+            paths = []
+        self._copy_input_files(paths)
+        return "break"
+
+    def _copy_input_files(self, paths: Iterable[Path]) -> None:
+        destination = self._input_folder()
+        destination.mkdir(parents=True, exist_ok=True)
+        copied, rejected = [], []
+        for source in paths:
+            sources = [item for item in source.iterdir() if item.is_file()] if source.is_dir() else [source]
+            for item in sources:
+                if item.suffix.lower() != ".xlsx" or item.name.startswith("~$"):
+                    rejected.append(item.name)
+                    continue
+                target = destination / item.name
+                try:
+                    if item.resolve() != target.resolve():
+                        shutil.copy2(item, target)
+                    copied.append(item.name)
+                except OSError as exc:
+                    rejected.append(f"{item.name}（{exc}）")
+        if copied:
+            self._set_check_message(f"已同步 {len(copied)} 個檔案：{', '.join(copied[:3])}{'…' if len(copied) > 3 else ''}", GREEN)
+            self._start_source_check()
+        if rejected:
+            self._set_check_message(f"略過不支援檔案：{', '.join(rejected)}", RED)
+
+    def _set_check_message(self, text: str, color: str) -> None:
+        if hasattr(self, "check_message") and self.check_message.winfo_exists():
+            self.check_message.configure(text=text, fg=color)
+
+    def _render_checks(self, checks: tuple[SourceCheck, ...]) -> None:
+        for child in self.check_frame.winfo_children():
+            child.destroy()
+        self.check_frame.columnconfigure(1, weight=1)
+        if not checks:
+            self.check_message = tk.Label(self.check_frame, text="正在檢查輸入檔案…", bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 10))
+            self.check_message.grid(row=0, column=0, columnspan=3, sticky="w", pady=4)
+            return
+        for row, check in enumerate(checks):
+            color = GREEN if check.status == "ok" else RED if check.blocks_run else MUTED
+            symbol = "✓" if check.status == "ok" else "!" if check.blocks_run else "…"
+            tk.Label(self.check_frame, text=symbol, bg=PANEL, fg=color, font=("Arial", 16, "bold"), width=3).grid(row=row, column=0, sticky="w")
+            tk.Label(self.check_frame, text=check.label, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 10, "bold"), width=18, anchor="w").grid(row=row, column=1, sticky="w")
+            tk.Label(self.check_frame, text=check.detail, bg=PANEL, fg=color, font=("Microsoft JhengHei UI", 9), anchor="w", justify="left", wraplength=680).grid(row=row, column=2, sticky="w", pady=3)
+        self.check_message = tk.Label(self.check_frame, text="", bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 9), anchor="w")
+        self.check_message.grid(row=len(checks), column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _start_source_check(self) -> None:
+        if self.running:
+            return
+        self._render_checks(())
+        self.start_button.configure(state="disabled")
+        self.rescan_button.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                self.events.put(("checks", check_sources(self.customer, self.mode, self.input_root)))
+            except Exception as exc:  # noqa: BLE001
+                self.events.put(("checks-error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _receive_checks(self, checks: tuple[SourceCheck, ...]) -> None:
+        self.checks = checks
+        self._render_checks(checks)
+        self.rescan_button.configure(state="normal")
+        can_start = bool(checks) and not any(item.blocks_run for item in checks)
+        self.start_button.configure(state="normal" if can_start else "disabled")
+        self._set_check_message("格式檢查完成，可以開始執行。" if can_start else "格式檢查未通過，請依上方原因修正後重新檢查。", GREEN if can_start else RED)
+
+    def _back(self) -> None:
+        self._show_avtc_mode() if self.customer == "AVTC" else self._show_customer()
+
+    def _start(self) -> None:
+        if self.running or not self.checks or any(item.blocks_run for item in self.checks):
+            return
+        self.running = True
+        self._show_running()
+        self.worker = threading.Thread(target=self._run_worker, daemon=True)
+        self.worker.start()
+
+    def _show_running(self) -> None:
+        self._clear_content()
+        mode_label = "整理DPS+PP" if self.mode == "dps-pp" else "整理CTB排程" if self.mode == "ctb" else "RAKEN 報表"
+        self._header("STEP 04 / 執行中", f"正在{mode_label}", "請稍候，Excel 整理期間可以從下方查看目前階段與處理紀錄。")
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(8, 20))
+        self.content.rowconfigure(3, weight=1)
         body.columnconfigure(0, weight=1)
-        body.rowconfigure(5, weight=1)
-
-        ttk.Label(
-            body,
-            text="Buyer Reports 產生器",
-            font=("TkDefaultFont", 20, "bold"),
-        ).grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            body,
-            text="選擇工廠與報表類型後，按開始產生報表。輸入檔仍放在 input 對應資料夾。",
-        ).grid(row=1, column=0, sticky="w", pady=(4, 16))
-
-        customer_frame = ttk.LabelFrame(body, text="1. 選擇工廠", padding=12)
-        customer_frame.grid(row=2, column=0, sticky="ew", pady=(0, 10))
-        for column in range(3):
-            customer_frame.columnconfigure(column, weight=1)
-        choices = (("AVTC", "AVTC"), ("RAKEN", "RAKEN"), ("全部執行", "all"))
-        for column, (label, value) in enumerate(choices):
-            widget = ttk.Radiobutton(
-                customer_frame,
-                text=label,
-                value=value,
-                variable=self.customer_var,
-                command=self._update_customer_view,
-            )
-            widget.grid(row=0, column=column, sticky="w", padx=8, pady=4)
-            self.selection_widgets.append(widget)
-
-        self.mode_frame = ttk.LabelFrame(body, text="2. 選擇 AVTC 報表類型", padding=12)
-        self.mode_frame.grid(row=3, column=0, sticky="ew", pady=(0, 10))
-        self.mode_frame.columnconfigure(0, weight=1)
-        self.mode_frame.columnconfigure(1, weight=1)
-        widget = ttk.Radiobutton(
-            self.mode_frame,
-            text="DPS+PP 報表（DPS整理後、PP整理後、DPS+PP）",
-            value="dps-pp",
-            variable=self.avtc_mode_var,
-            command=self._refresh_sources,
-        )
-        widget.grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        self.selection_widgets.append(widget)
-        widget = ttk.Radiobutton(
-            self.mode_frame,
-            text="CTB / ETA 報表（使用 CTB 版型排程）",
-            value="ctb",
-            variable=self.avtc_mode_var,
-            command=self._refresh_sources,
-        )
-        widget.grid(row=0, column=1, sticky="w", padx=8, pady=4)
-        self.selection_widgets.append(widget)
-
-        source_frame = ttk.LabelFrame(body, text="3. 輸入與輸出位置", padding=12)
-        source_frame.grid(row=4, column=0, sticky="ew", pady=(0, 10))
-        source_frame.columnconfigure(1, weight=1)
-        ttk.Label(source_frame, text="本次輸入：").grid(row=0, column=0, sticky="nw", padx=(0, 8))
-        ttk.Label(source_frame, textvariable=self.input_path_var).grid(row=0, column=1, sticky="w")
-        ttk.Label(source_frame, text="輸出位置：").grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=(5, 0))
-        ttk.Label(source_frame, textvariable=self.output_path_var).grid(row=1, column=1, sticky="w", pady=(5, 0))
-        ttk.Label(source_frame, textvariable=self.source_status_var).grid(
-            row=2,
-            column=0,
-            columnspan=2,
-            sticky="w",
-            pady=(10, 0),
-        )
-
-        progress_frame = ttk.LabelFrame(body, text="執行進度", padding=12)
-        progress_frame.grid(row=5, column=0, sticky="nsew", pady=(0, 10))
-        progress_frame.columnconfigure(0, weight=1)
-        progress_frame.rowconfigure(2, weight=1)
-        ttk.Label(progress_frame, textvariable=self.stage_var).grid(row=0, column=0, sticky="w")
-        self.progress = ttk.Progressbar(progress_frame, mode="determinate", maximum=1, value=0)
-        self.progress.grid(row=1, column=0, sticky="ew", pady=(8, 10))
-        self.log_text = tk.Text(progress_frame, height=12, wrap="word", state="disabled")
-        self.log_text.grid(row=2, column=0, sticky="nsew")
-        log_scroll = ttk.Scrollbar(progress_frame, orient="vertical", command=self.log_text.yview)
-        log_scroll.grid(row=2, column=1, sticky="ns")
-        self.log_text.configure(yscrollcommand=log_scroll.set)
-
-        action_frame = ttk.Frame(body)
-        action_frame.grid(row=6, column=0, sticky="ew")
-        action_frame.columnconfigure(0, weight=1)
-        self.refresh_button = ttk.Button(action_frame, text="重新掃描輸入", command=self._refresh_sources)
-        self.refresh_button.grid(row=0, column=0, sticky="w")
-        self.open_button = ttk.Button(action_frame, text="開啟 output", command=self._open_output)
-        self.open_button.grid(row=0, column=1, padx=(8, 0))
-        self.start_button = ttk.Button(action_frame, text="開始產生報表", command=self._start)
-        self.start_button.grid(row=0, column=2, padx=(8, 0))
-
-    @staticmethod
-    def _xlsx_count(path: Path) -> int:
-        if not path.is_dir():
-            return 0
-        return sum(
-            1
-            for item in path.iterdir()
-            if item.is_file()
-            and item.suffix.lower() == ".xlsx"
-            and not item.name.startswith("~$")
-        )
-
-    def _selected_input_output(self) -> tuple[Path, Path]:
-        customer = self.customer_var.get()
-        mode = self.avtc_mode_var.get()
-        if customer == "AVTC":
-            folder = "CTB" if mode == "ctb" else "DPS_PP"
-            return (
-                self.input_root / "AVTC" / folder,
-                self.output_root / "AVTC" / folder,
-            )
-        if customer == "RAKEN":
-            return self.input_root / "RAKEN", self.output_root / "RAKEN"
-        return self.input_root, self.output_root
-
-    def _update_customer_view(self) -> None:
-        customer = self.customer_var.get()
-        if customer == "RAKEN":
-            self.mode_frame.grid_remove()
-        else:
-            self.mode_frame.grid()
-        self._refresh_sources()
-
-    def _refresh_sources(self) -> None:
-        customer = self.customer_var.get()
-        mode = self.avtc_mode_var.get()
-        if customer == "AVTC":
-            input_path = self.input_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP")
-            output_path = self.output_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP")
-            count = self._xlsx_count(input_path)
-            status = f"AVTC {('CTB' if mode == 'ctb' else 'DPS+PP')}：找到 {count} 個 Excel 檔"
-        elif customer == "RAKEN":
-            input_path = self.input_root / "RAKEN"
-            output_path = self.output_root / "RAKEN"
-            count = self._xlsx_count(input_path)
-            status = f"RAKEN：找到 {count} 個 Excel 檔"
-        else:
-            input_path = self.input_root
-            output_path = self.output_root
-            avtc_count = self._xlsx_count(self.input_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP"))
-            raken_count = self._xlsx_count(self.input_root / "RAKEN")
-            count = avtc_count + raken_count
-            status = f"全部執行：AVTC {avtc_count} 個、RAKEN {raken_count} 個 Excel 檔"
-
-        self.input_path_var.set(str(input_path))
-        self.output_path_var.set(str(output_path))
-        self.source_status_var.set(status)
-        if not self.running:
-            self.start_button.configure(state="normal" if count else "disabled")
+        tk.Label(body, text="目前階段", bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 10, "bold")).grid(row=0, column=0, sticky="w")
+        self.stage_var = tk.StringVar(value="正在啟動報表產生器…")
+        tk.Label(body, textvariable=self.stage_var, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 12, "bold")).grid(row=1, column=0, sticky="w", pady=(2, 8))
+        self.progress = ttk.Progressbar(body, style="Buyer.Horizontal.TProgressbar", mode="determinate", maximum=1, value=0)
+        self.progress.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        self.percent_var = tk.StringVar(value="0%")
+        tk.Label(body, textvariable=self.percent_var, bg=PANEL, fg=NAVY, font=("Microsoft JhengHei UI", 10, "bold")).grid(row=3, column=0, sticky="e")
+        log_frame = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
+        log_frame.grid(row=4, column=0, sticky="nsew", pady=(8, 0))
+        body.rowconfigure(4, weight=1)
+        self.log_text = tk.Text(log_frame, height=8, wrap="word", state="disabled", bg=CREAM, fg=NAVY_DARK, relief="flat", font=("Consolas", 9))
+        self.log_text.pack(side="left", fill="both", expand=True, padx=8, pady=6)
+        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        scroll.pack(side="right", fill="y")
+        self.log_text.configure(yscrollcommand=scroll.set)
 
     def _append_log(self, message: str) -> None:
+        if not hasattr(self, "log_text") or not self.log_text.winfo_exists():
+            return
         self.log_text.configure(state="normal")
         self.log_text.insert("end", message + "\n")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def _set_running(self, running: bool) -> None:
-        self.running = running
-        state = "disabled" if running else "normal"
-        self.start_button.configure(state=state)
-        self.open_button.configure(state=state)
-        for widget in self.selection_widgets:
-            widget.configure(state=state)
-        if self.refresh_button is not None:
-            self.refresh_button.configure(state=state)
-
-    def _start(self) -> None:
-        if self.running:
-            return
-        customer = self.customer_var.get()
-        mode = self.avtc_mode_var.get()
-        if customer == "AVTC":
-            input_path = self.input_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP")
-            if not self._xlsx_count(input_path):
-                messagebox.showwarning("缺少輸入檔", f"請先將 Excel 放入：\n{input_path}", parent=self.root)
-                return
-        elif customer == "RAKEN" and not self._xlsx_count(self.input_root / "RAKEN"):
-            messagebox.showwarning(
-                "缺少輸入檔",
-                f"請先將 RAKEN Excel 放入：\n{self.input_root / 'RAKEN'}",
-                parent=self.root,
-            )
-            return
-        elif customer == "all":
-            avtc_folder = self.input_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP")
-            if not self._xlsx_count(avtc_folder) and not self._xlsx_count(self.input_root / "RAKEN"):
-                messagebox.showwarning("缺少輸入檔", "AVTC 與 RAKEN 都找不到可處理的 Excel。", parent=self.root)
-                return
-
-        self._set_running(True)
-        self.progress.configure(value=0, maximum=1)
-        self.stage_var.set("正在啟動報表產生器…")
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
-        self.worker = threading.Thread(
-            target=self._run_worker,
-            args=(customer, mode),
-            daemon=True,
-        )
-        self.worker.start()
-
-    def _run_worker(self, customer: str, mode: str) -> None:
-        def on_log(message: str) -> None:
-            self.events.put(("log", message))
-
-        def on_progress(label: str, current: int, total: int) -> None:
-            self.events.put(("progress", label, current, total))
-
-        set_runtime_callbacks(log_callback=on_log, progress_callback=on_progress)
-        codes: list[int] = []
+    def _run_worker(self) -> None:
+        set_runtime_callbacks(log_callback=lambda message: self.events.put(("log", message)), progress_callback=lambda label, current, total: self.events.put(("progress", label, current, total)))
         try:
-            if customer == "all":
-                avtc_folder = self.input_root / "AVTC" / ("CTB" if mode == "ctb" else "DPS_PP")
-                customers = tuple(
-                    selected_customer
-                    for selected_customer, available in (
-                        ("AVTC", self._xlsx_count(avtc_folder)),
-                        ("RAKEN", self._xlsx_count(self.input_root / "RAKEN")),
-                    )
-                    if available
-                )
-            else:
-                customers = (customer,)
-            for selected_customer in customers:
-                argv = ["--customer", selected_customer, "--quiet"]
-                if selected_customer == "AVTC":
-                    argv.extend(["--avtc-mode", mode])
-                code = runner.main(argv, gui_mode=True)
-                codes.append(code)
-            self.events.put(("done", 0 if codes and all(code == 0 for code in codes) else 1))
-        except Exception as exc:  # noqa: BLE001 - show the error in the GUI
+            argv = ["--customer", self.customer, "--quiet"]
+            if self.customer == "AVTC":
+                argv.extend(["--avtc-mode", self.mode])
+            self.events.put(("done", runner.main(argv, gui_mode=True)))
+        except Exception as exc:  # noqa: BLE001
             self.events.put(("done", 1, str(exc)))
         finally:
             set_runtime_callbacks()
+
+    def _show_finished(self, code: int, error: str = "") -> None:
+        self.running = False
+        self._clear_content()
+        if code == 0:
+            self._header("STEP 05 / 完成", "報表已完成", "可以開啟輸出資料夾查看本次產出。")
+            color, text = GREEN, f"產出位置：{self._output_folder()}"
+        else:
+            self._header("執行結果", "報表產生失敗", "輸入檔或 Excel 內容可能在執行時出現問題。")
+            color, text = RED, error or "請查看 output 資料夾內的 log。"
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(20, 0))
+        tk.Label(body, text=text, bg=PANEL, fg=color, font=("Microsoft JhengHei UI", 11), justify="left", wraplength=850).pack(anchor="w", pady=(0, 18))
+        actions = tk.Frame(body, bg=PANEL)
+        actions.pack(anchor="w")
+        tk.Button(actions, text="開啟 output", command=self._open_output, width=16, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
+        tk.Button(actions, text="回到首頁", command=self._show_welcome, width=16, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left", padx=(8, 0))
 
     def _poll_events(self) -> None:
         try:
             while True:
                 event = self.events.get_nowait()
-                kind = event[0]
-                if kind == "log":
+                if event[0] == "checks":
+                    self._receive_checks(event[1])
+                elif event[0] == "checks-error":
+                    self._receive_checks((SourceCheck("check", "輸入檢查", "error", event[1]),))
+                elif event[0] == "log":
                     self._append_log(event[1])
-                elif kind == "progress":
-                    _kind, label, current, total = event
-                    if total > 0:
+                elif event[0] == "progress":
+                    _, label, current, total = event
+                    if hasattr(self, "progress") and total:
                         self.progress.configure(maximum=total, value=current)
-                    self.stage_var.set(label or "準備中…")
-                elif kind == "done":
-                    code = event[1]
-                    error = event[2] if len(event) > 2 else ""
-                    self._set_running(False)
-                    self._refresh_sources()
-                    if code == 0:
-                        self.stage_var.set("完成")
-                        messagebox.showinfo(
-                            "Buyer Reports",
-                            "報表已完成。\n\n可按「開啟 output」查看產出檔。",
-                            parent=self.root,
-                        )
-                    else:
-                        self.stage_var.set("執行失敗")
-                        messagebox.showerror(
-                            "Buyer Reports 執行失敗",
-                            error or "請查看畫面紀錄及 output 對應資料夾的 log。",
-                            parent=self.root,
-                        )
+                        self.percent_var.set(f"{round(current / total * 100)}%")
+                    if hasattr(self, "stage_var"):
+                        self.stage_var.set(label or "準備中…")
+                elif event[0] == "done":
+                    self._show_finished(event[1], event[2] if len(event) > 2 else "")
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
 
     def _open_output(self) -> None:
-        _input_path, output_path = self._selected_input_output()
-        if self.customer_var.get() == "all":
-            output_path = self.output_root
-        output_path.mkdir(parents=True, exist_ok=True)
+        folder = self._output_folder()
+        folder.mkdir(parents=True, exist_ok=True)
         try:
             if sys.platform == "win32":
-                os.startfile(str(output_path))
+                os.startfile(str(folder))
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(output_path)])
+                subprocess.Popen(["open", str(folder)])
             else:
-                subprocess.Popen(["xdg-open", str(output_path)])
+                subprocess.Popen(["xdg-open", str(folder)])
         except Exception as exc:
             messagebox.showerror("無法開啟資料夾", str(exc), parent=self.root)
 
@@ -350,14 +414,16 @@ class BuyerReportsApp:
         self.root.destroy()
 
 
+def _new_root():
+    return TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
+
+
 def main() -> int:
     try:
-        root = tk.Tk()
+        root = _new_root()
     except tk.TclError as exc:
         print(f"無法啟動圖形介面，改用終端機模式：{exc}", file=sys.stderr)
         return runner.main([])
-
     BuyerReportsApp(root)
     root.mainloop()
     return 0
-

@@ -40,10 +40,15 @@ if exist release\BuyerReports rmdir /s /q release\BuyerReports
 %PYTHON_CMD% -m PyInstaller ^
   --clean ^
   --onedir ^
-  --console ^
+  --windowed ^
+  --add-data "%~dp0assets;assets" ^
   --hidden-import tkinter ^
   --hidden-import tkinter.ttk ^
   --hidden-import tkinter.messagebox ^
+  --hidden-import PIL.ImageTk ^
+  --hidden-import PIL._tkinter_finder ^
+  --hidden-import tkinterdnd2 ^
+  --collect-all tkinterdnd2 ^
   --name BuyerReports ^
   --distpath release ^
   --workpath build ^
@@ -58,9 +63,13 @@ if errorlevel 1 (
 
 if not exist release\BuyerReports\input mkdir release\BuyerReports\input
 if not exist release\BuyerReports\input\AVTC mkdir release\BuyerReports\input\AVTC
+if not exist release\BuyerReports\input\AVTC\DPS_PP mkdir release\BuyerReports\input\AVTC\DPS_PP
+if not exist release\BuyerReports\input\AVTC\CTB mkdir release\BuyerReports\input\AVTC\CTB
 if not exist release\BuyerReports\input\RAKEN mkdir release\BuyerReports\input\RAKEN
 if not exist release\BuyerReports\output mkdir release\BuyerReports\output
 if not exist release\BuyerReports\output\AVTC mkdir release\BuyerReports\output\AVTC
+if not exist release\BuyerReports\output\AVTC\DPS_PP mkdir release\BuyerReports\output\AVTC\DPS_PP
+if not exist release\BuyerReports\output\AVTC\CTB mkdir release\BuyerReports\output\AVTC\CTB
 if not exist release\BuyerReports\output\RAKEN mkdir release\BuyerReports\output\RAKEN
 copy /Y "Windows執行檔(exe)使用說明.txt" "release\BuyerReports\Windows執行檔(exe)使用說明.txt" >nul
 copy /Y "buyer_reports.ini" "release\BuyerReports\buyer_reports.ini" >nul

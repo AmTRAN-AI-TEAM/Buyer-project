@@ -64,14 +64,18 @@ BuyerReports/
   Raken_ctb_eta_days.ini（可選；RAKEN CTB ETA 設定，不存在時第一次執行會自動建立）
   input/
     AVTC/
+      DPS_PP/
+      CTB/
     RAKEN/
   output/
     AVTC/
+      DPS_PP/
+      CTB/
     RAKEN/
   Windows執行檔(exe)使用說明.txt
 
 注意：輸入資料夾名稱是 input，請不要改名。
-注意：AVTC 檔案請放 input/AVTC，RAKEN 檔案請放 input/RAKEN。
+注意：AVTC DPS+PP 檔案請放 input/AVTC/DPS_PP；AVTC CTB 原檔請放 input/AVTC/CTB；RAKEN 檔案請放 input/RAKEN。
 注意：buyer_reports.ini 是 sheet / 欄位偵測關鍵字設定，請和 BuyerReports.exe 放在同一層。
 注意：AVTC_ctb_eta_days.ini 與 Raken_ctb_eta_days.ini 是 CTB ETA Supplier Site 提前天數設定，請和 BuyerReports.exe 放在同一層；若檔案不存在，程式會自動建立。
 注意：如果收到的是 zip 壓縮檔，請先完整解壓縮，不要在壓縮檔視窗內直接雙擊 BuyerReports.exe。
@@ -82,39 +86,27 @@ BuyerReports/
 
 2. 進入解壓後的 BuyerReports 資料夾。
 
-3. 把 DPS 與 PP 來源 Excel 檔放進對應資料夾。
-   - AVTC 檔案放進 input/AVTC
+3. 可先把來源 Excel 放進對應資料夾，也可以開啟程式後直接拖放。
+   - AVTC DPS+PP 檔案放進 input/AVTC/DPS_PP
+   - AVTC CTB 原檔放進 input/AVTC/CTB
    - RAKEN 檔案放進 input/RAKEN
-   - DPS 檔名需包含 DPS
-   - PP 檔名需包含 PP
-   - 若要產 CTB，同一個客戶資料夾也需有含 BOM1、open po、over shortage 工作表的 Excel
+   - DPS 檔名需包含 DPS；PP 檔名需包含 PP
 
 4. 關閉已開啟的輸出檔，避免 Excel 鎖住檔案。
 
 5. 雙擊 BuyerReports.exe。
    若 Windows 顯示 SmartScreen 警告，請確認檔案來源可信後，點「更多資訊」再點「仍要執行」。
-   首先請選擇本次要處理的客戶：AVTC、RAKEN 或「全部執行」。選擇 AVTC 時會略過 RAKEN 週次設定。
-   選擇 RAKEN 或「全部執行」時，若 input/RAKEN 內有 Excel，會出現 RAKEN DPS+PP 週數選擇視窗；請選擇 2 週、3 週或 4 週，此選項只影響 output/RAKEN/DPS+PP.xlsx。
-   若選定客戶有 CTB 來源，接著會依客戶出現 CTB ETA Supplier site 設定視窗；全部執行時 AVTC 與 RAKEN 會分別使用各自的設定檔。
-   已確認區與新偵測區的 Supplier site 都可以直接修改提前天數；雙擊數字後修改，按 Enter 會出現確認視窗。
-   表格會顯示 Supplier、Supplier site、備註、提前天數與狀態；備註欄可雙擊後直接輸入文字。
-   可用「搜尋 Supplier site」、「搜尋 Supplier」、「搜尋備註」三個欄位快速篩選；搜尋可輸入繁體中文、簡體中文、英文、數字，例如輸入 OL 可找到包含 OL 的項目。
-   輸入兩個連續星號 `**` 可代表任意長度的文字，例如輸入 CN**SIO 可找到 CNF22556V-WIESIO；單一星號 `*` 會視為一般文字。
-   清單支援 Ctrl 多選、Shift 連續選取及 Ctrl+A 全選；輸入選取 Supplier site 的提前天數後，可按「套用選取項目」。
-   「全部套用預設值」按下後會先出現確認視窗；確認後才會將清單內所有 Supplier site 套用目前預設值，預設為 15 天。
-   尚未完成設定的新偵測 Supplier site 只會在狀態欄以紅底標示，完成套用後恢復一般底色。
-   Supplier site 表頭的「隱藏」按鈕可收縮該欄，收縮後只留下紅底「展開」按鈕，再按即可展開。
-   各欄位表頭右側的 ↑/↓ 按鈕可依 Supplier、Supplier site、備註、提前天數與狀態進行順序／倒序排列；預設會將紅底的新偵測 Supplier site 排在前面。
-   若本次偵測到新的 Supplier site，會先顯示警告視窗，標題與項目清單之間以空白行分隔。
-   設定完成後按「確定並開始執行」才會產出報表；按「取消執行」則取消本次執行。
-   執行時會顯示階段式進度條。
+   首頁先選擇 AVTC 或 RAKEN；AVTC 下一頁會顯示兩個按鈕：「整理DPS+PP」與「整理CTB排程」。介面不再提供「全部執行」。
+   下一頁會列出輸入資料夾與格式檢查結果。可將 Excel 拖到輸入區，程式會同步複製到該流程的 input 子資料夾；也可以按輸入區用檔案選擇器加入。
+   若輸入缺少必要檔案、工作表或核心欄位，畫面會列出原因且「確認無誤，開始執行」保持停用；修正檔案後按「重新檢查」。
+   檢查通過後按「確認無誤，開始執行」，執行畫面會顯示目前階段、進度條與 log。完成後可按「開啟 output」查看產出。
 
 6. 執行完成後，到對應 output 資料夾取得：
-   - output/AVTC/DPS整理後.xlsx
-   - output/AVTC/PP整理後.xlsx
-   - output/AVTC/DPS+PP.xlsx
-   - output/AVTC/CTB.xlsx
-   - output/AVTC/ETA.xlsx
+   - output/AVTC/DPS_PP/DPS整理後.xlsx
+   - output/AVTC/DPS_PP/PP整理後.xlsx
+   - output/AVTC/DPS_PP/DPS+PP.xlsx
+   - output/AVTC/CTB/CTB.xlsx
+   - output/AVTC/CTB/ETA.xlsx
    - output/RAKEN/DPS整理後.xlsx
    - output/RAKEN/PP整理後.xlsx
    - output/RAKEN/DPS+PP.xlsx

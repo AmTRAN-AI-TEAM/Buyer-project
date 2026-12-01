@@ -78,11 +78,14 @@ buyer-reports/
 ├── build_exe.bat               # Windows 打包腳本（產生 exe）
 ├── generate_buyer_reports.py   # 入口檔
 ├── buyer_reports.ini           # sheet / 欄位偵測關鍵字設定
+├── assets/
+│   └── app_background.png      # Windows GUI 背景圖
 ├── AVTC_ctb_eta_days.ini       # 舊版 AVTC 設定，現行 AVTC 不再讀取
 ├── Raken_ctb_eta_days.ini      # RAKEN CTB ETA Supplier Site 提前天數
 ├── buyer_reports/              # 主程式模組
 │   ├── common.py               # Excel / 設定相容門面（保留既有匯入名稱）
 │   ├── runtime.py              # 終端機、GUI log / progress、Windows exe 判斷
+│   ├── source_check.py         # GUI 執行前的輸入格式檢查
 │   ├── ctb_components/         # CTB 子元件
 │   │   ├── models.py           # CTB 共用資料模型
 │   │   ├── schedule.py         # CTB / ETA 純排程計算
@@ -169,8 +172,8 @@ RAKEN DPS 會把所有格式正確的 DPS 檔合併，格式不符的檔案會�
 也可用 `--dps` / `--pp` 明確指定。
 每次執行都會在本次處理的客戶輸出資料夾寫入 `log`，例如
 `output/RAKEN/log`，方便回查成功訊息或錯誤原因。
-不帶參數或使用 `--gui` 時，Linux 會開啟 Tkinter 點選介面；介面會先選工廠，選 AVTC 後再選 `DPS+PP` 或 `CTB / ETA`。若沒有圖形桌面，會退回原本的終端機流程。命令列省略 `--avtc-mode` 時仍會顯示終端機選單；Windows exe 會先選客戶，再跳出 AVTC 報表類型視窗。
-AVTC `dps-pp` 模式只需要 DPS 與 PP 原始檔；`ctb` 模式只需要一份固定 1123 CTB 版型（內含必要工作表），兩種模式的輸出分別放在 `output/AVTC/DPS_PP/` 與 `output/AVTC/CTB/`。
+不帶參數或使用 `--gui` 時，會開啟使用 `assets/app_background.png` 的桌面介面：先選 AVTC / RAKEN；選 AVTC 後再選 `整理DPS+PP` 或 `整理CTB排程`。介面會先檢查輸入格式，檢查未通過時不允許開始執行；檢查通過後才會顯示進度條與執行紀錄。Windows 版支援將 Excel 拖放到輸入區，檔案會複製到對應 `input` 資料夾並重新檢查。
+AVTC `dps-pp` 模式只需要 `input/AVTC/DPS_PP/` 內的 DPS 與 PP 原始檔；`ctb` 模式只需要 `input/AVTC/CTB/` 內的一份可辨識 CTB 排程版型，兩種模式的輸出分別放在 `output/AVTC/DPS_PP/` 與 `output/AVTC/CTB/`。
 AVTC 根目錄不再搜尋 Excel；若檔案仍直接放在 `input/AVTC/`，程式會在 log 提醒，必須移到對應的 `DPS_PP/` 或 `CTB/` 子資料夾。
 RAKEN 若有含 `demand` / `PO` 的參考檔與 `shortage.xlsx`，會依 RAKEN 專用規則再產出 `CTB.xlsx` 與 `ETA.xlsx`；參考檔沒有 CTB sheet 時，會新建只有固定欄位標題的 CTB 版型。
 若完全沒有該客戶所需的 CTB 來源，程式只會產出 DPS / PP / DPS+PP，不會嘗試產 CTB；若只有部分 CTB 來源，CTB 會略過並在 log 中顯示原因。
@@ -320,16 +323,20 @@ BuyerReports/
 ├── Raken_ctb_eta_days.ini      # 可選；RAKEN CTB ETA 設定
 ├── input/
 │   ├── AVTC/
+│   │   ├── DPS_PP/
+│   │   └── CTB/
 │   └── RAKEN/
 ├── output/
 │   ├── AVTC/
+│   │   ├── DPS_PP/
+│   │   └── CTB/
 │   └── RAKEN/
 └── Windows執行檔(exe)使用說明.txt
 ```
 
 使用者可將 AVTC DPS / PP 放進 `input/AVTC/DPS_PP/`，將一份檔名含 `CTB` 的固定或替代核心 CTB 版型放進 `input/AVTC/CTB/`；RAKEN 檔案放進 `input/RAKEN/`，再雙擊 `BuyerReports.exe`。
-程式會先讓使用者選擇 `AVTC`、`RAKEN` 或「全部執行」；選擇 AVTC 後會再顯示 `DPS+PP 報表` / `CTB / ETA 報表` 視窗。
-選擇的模式才會在本次產出對應報表。選擇 RAKEN 或全部執行時，若適用，會先出現 RAKEN 週次選擇視窗。
+程式會先讓使用者選擇 `AVTC` 或 `RAKEN`；選擇 AVTC 後會顯示 `整理DPS+PP` / `整理CTB排程` 兩個按鈕，介面不提供「全部執行」。
+選定流程後會先檢查輸入檔，缺檔或格式不符時會停在檢查頁並說明原因；Windows 版也可將 Excel 拖放到輸入區，檔案會同步複製到對應 input 子資料夾。
 AVTC 的 CTB 模式只讀取 CTB 版型，不要求本次先產出 `DPS+PP.xlsx`。
 RAKEN 則使用該資料夾內所有 DPS、PP、參考檔與 `shortage.xlsx` 的專用輸入規則，
 其中參考檔檔名不限，但需同時含 `demand`、`PO` 工作表，`CTB` sheet 可選。
