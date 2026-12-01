@@ -122,7 +122,7 @@ def _check_ctb(folder: Path) -> SourceCheck:
             "ctb",
             "CTB 排程原檔",
             "ok",
-            f"找到可排程版型：{valid[0].name}（已辨識日期、類別與 Demand/ETA/Other/Balance）",
+            f"找到可排程 CTB：{valid[0].name}（已辨識日期、類別與 Demand/ETA/Other/Balance 核心結構）",
             tuple(valid),
         )
     if not candidates:

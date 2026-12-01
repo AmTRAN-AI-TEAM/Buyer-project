@@ -2256,8 +2256,8 @@ def run_avtc_ctb_report(
         template_path = find_optional_ctb_template_workbook(context.input_dir)
         if template_path is None:
             raise SystemExit(
-                f"{context.input_dir} 找不到可排程的 AVTC CTB 版型（檔名需含 CTB，"
-                "且需有日期期間、類別與 Demand/ETA/Other/Balance 列）"
+                f"{context.input_dir} 找不到可排程的 AVTC CTB 檔案（檔名與工作表需含 CTB，"
+                "且需有日期期間、類別與 Demand/ETA/Other/Balance 核心結構）"
             )
         progress_step(f"{title}: 產出 CTB")
         info = generate_avtc_ctb_from_template(
@@ -2267,40 +2267,23 @@ def run_avtc_ctb_report(
             eta_progress_callback=lambda: progress_step(f"{eta_title}: 產出報表"),
         )
         log(f"\n--- {title}（CTB-only）---")
-        if info.get("mode") == "flexible-template":
-            log(
-                f"  CTB 版型來源    ：{template_path.name}"
-                "（自動辨識核心欄位；不使用外部 DPS/PP，保留原始工作表/格式）"
-            )
-            log(
-                "  ETA 日期規則    ：先清空所有 ETA；以 Demand、Other、初始 Balance"
-                "重算第一個負 Balance，再依類別往前回推；無負值則留白"
-            )
-            log(
-                "  ETA 類別規則    ："
-                f"SET/AV BAR={AVTC_ETA_LEAD_DAYS['set']}、"
-                f"SMT/PD2/PD2&SET={AVTC_ETA_LEAD_DAYS['smt']}、"
-                f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
-                "未辨識類別（例如呆料）略過排程"
-            )
-            if info.get("skipped_categories"):
-                log(f"  略過類別        ：{info['skipped_categories']}")
-        else:
-            log(
-                f"  CTB 版型來源    ：{template_path.name}"
-                "（不使用外部 DPS/PP；保留檔內公式相依工作表以支援 Excel/LibreOffice 重算）"
-            )
-            log(
-                "  ETA 日期規則    ：先清空所有 ETA；從第一個負 Balance"
-                "依 E 欄 SET/SMT/JIT 往前回推，無負值則全部留白"
-            )
-            log(
-                "  ETA 提前天數    ："
-                f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
-                f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
-                f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
-                "數量使用第一個負 Balance 的絕對值並集中於同一格"
-            )
+        log(
+            f"  CTB 來源        ：{template_path.name}（自動辨識核心欄位；"
+            "不使用外部 DPS/PP，保留輸入 CTB 的工作表/格式）"
+        )
+        log(
+            "  ETA 日期規則    ：先清空所有 ETA；以 Demand、Other、初始 Balance"
+            "重算第一個負 Balance，再依類別往前回推；無負值則留白"
+        )
+        log(
+            "  ETA 類別規則    ："
+            f"SET/AV BAR={AVTC_ETA_LEAD_DAYS['set']}、"
+            f"SMT/PD2/PD2&SET={AVTC_ETA_LEAD_DAYS['smt']}、"
+            f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
+            "未辨識類別（例如呆料）略過排程"
+        )
+        if info.get("skipped_categories"):
+            log(f"  略過類別        ：{info['skipped_categories']}")
         log("  MOQ             ：保留 CTB 版型內容，目前不參與 ETA 計算")
         log(
             f"  輸出            ：{info['parts']} 個料號，"
@@ -2513,12 +2496,12 @@ def run_ctb_report(
         if info.get("template_source") is not None:
             log(
                 f"  CTB 版型來源    ：{info['template_source'].name}"
-                f"（工作表 {info.get('template_sheet', 'CTB')}；固定 1123 版型，保留版型欄位/格式，數值重算）"
+                f"（工作表 {info.get('template_sheet', 'CTB')}；沿用輸入欄位/格式，數值重算）"
             )
         else:
             # generate_ctb rejects this case; keep this branch defensive for
             # callers that inspect the log before the generator raises.
-            log("  CTB 版型來源    ：未提供固定 1123 版型")
+            log("  CTB 版型來源    ：未提供可用的 CTB 核心結構")
         log(
             f"  輸入資料        ：BOM {info['bom_rows']} 列，"
             f"over shortage {info['over_shortage_rows']} 列，"

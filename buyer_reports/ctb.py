@@ -416,17 +416,17 @@ def workbook_is_fixed_avtc_template(path: Path) -> bool:
 
 
 def _flexible_ctb_row_type(value: Any) -> str:
-    """Normalize the row labels used by non-1123 AVTC CTB files."""
+    """Normalize CTB row labels by meaning instead of exact spelling."""
     text = _cell_text(value).casefold()
     if text == "po balance" or text.startswith("po balance "):
         return ""
-    if text == "demand" or text.startswith("demand "):
+    if text.startswith("demand"):
         return "demand"
-    if text == "eta":
+    if text.startswith("eta"):
         return "eta"
-    if text == "other":
+    if text.startswith("other"):
         return "other"
-    if text == "balance" or text.startswith("balance "):
+    if text.startswith("balance"):
         return "balance"
     return ""
 
@@ -574,7 +574,13 @@ def _detect_flexible_avtc_layout(ws) -> dict[str, Any] | None:
     }
 
 
-def workbook_is_flexible_avtc_template(path: Path) -> bool:
+def workbook_has_avtc_ctb_core_layout(path: Path) -> bool:
+    """Return whether a CTB workbook has the shared scheduling structure.
+
+    The workbook may use any column positions or header-row number.  The only
+    name-based requirements remain the CTB filename and CTB-related sheet,
+    which keep unrelated Excel files out of the CTB input folder.
+    """
     if not workbook_is_ctb_template(path):
         return False
     try:
@@ -588,8 +594,13 @@ def workbook_is_flexible_avtc_template(path: Path) -> bool:
         wb.close()
 
 
+def workbook_is_flexible_avtc_template(path: Path) -> bool:
+    """Backward-compatible name for the shared core-layout detector."""
+    return workbook_has_avtc_ctb_core_layout(path)
+
+
 def workbook_is_avtc_schedulable_template(path: Path) -> bool:
-    return workbook_is_fixed_avtc_template(path) or workbook_is_flexible_avtc_template(path)
+    return workbook_has_avtc_ctb_core_layout(path)
 
 
 def workbook_has_any_ctb_sheet(path: Path) -> bool:
@@ -2118,8 +2129,8 @@ def _generate_fixed_avtc_ctb_from_template(
     """
     if not workbook_is_fixed_avtc_template(template_path):
         raise SystemExit(
-            "AVTC CTB 必須提供固定 1123 CTB 版型（檔名需含 CTB，且 E 欄含 SET/SMT/JIT、"
-            "G 欄為 MOQ、P 欄為 ETA 目標、Q 欄起為日期期間）。"
+            "AVTC CTB 找不到可用的 CTB 核心欄位，請確認日期期間、類別與"
+            "Demand/ETA/Other/Balance 列都能被辨識。"
         )
 
     with _temporary_ctb_source_view(
@@ -2613,7 +2624,7 @@ def generate_avtc_ctb_from_template(
     *,
     eta_progress_callback: Callable[[], None] | None = None,
 ) -> dict:
-    """Schedule either the fixed 1123 layout or a compatible CTB core layout."""
+    """Schedule a CTB workbook using its detected core layout."""
     if workbook_is_fixed_avtc_template(template_path):
         return _generate_fixed_avtc_ctb_from_template(
             template_path,
@@ -2629,7 +2640,7 @@ def generate_avtc_ctb_from_template(
             eta_progress_callback=eta_progress_callback,
         )
     raise SystemExit(
-        "AVTC CTB 找不到可排程版型：需有 CTB 工作表、日期期間欄、類別欄，"
+        "AVTC CTB 找不到可排程核心結構：需有 CTB 工作表、日期期間欄、類別欄，"
         "以及 Demand/ETA/Other/Balance 列。"
     )
 
@@ -2650,8 +2661,8 @@ def generate_ctb(
 ) -> dict:
     if template_path is None or not workbook_is_fixed_avtc_template(template_path):
         raise SystemExit(
-            "AVTC CTB 必須提供固定 1123 CTB 版型（檔名需含 CTB，且 E 欄含 SET/SMT/JIT、"
-            "G 欄為 MOQ、P 欄為 ETA 目標、Q 欄起為日期期間）。"
+            "AVTC CTB 找不到可用的 CTB 核心欄位，請確認日期期間、類別與"
+            "Demand/ETA/Other/Balance 列都能被辨識。"
         )
     original_template_path = template_path
     with _temporary_ctb_source_view(
