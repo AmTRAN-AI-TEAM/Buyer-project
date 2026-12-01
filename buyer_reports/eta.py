@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
@@ -65,11 +65,26 @@ def _write_period_header(ws, periods: Sequence[Any]) -> None:
             write_text_cell(ws.cell(4, offset), _period_text(period, "header4") or _period_text(period, "label"))
 
 
-def write_eta_report(output_path: Path, periods: Sequence[Any], rows: Sequence[EtaReportRow]) -> dict[str, int | Path]:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = ETA_SHEET_NAME
+def _safe_sheet_title(value: str, used_titles: set[str]) -> str:
+    title = str(value or "Sheet1").strip() or "Sheet1"
+    for character in "[]:*?/\\":
+        title = title.replace(character, "_")
+    title = title[:31] or "Sheet1"
+    candidate = title
+    suffix = 2
+    while candidate.casefold() in {item.casefold() for item in used_titles}:
+        suffix_text = f"_{suffix}"
+        candidate = f"{title[:31 - len(suffix_text)]}{suffix_text}"
+        suffix += 1
+    used_titles.add(candidate)
+    return candidate
 
+
+def _write_eta_sheet(
+    ws,
+    periods: Sequence[Any],
+    rows: Sequence[EtaReportRow],
+) -> None:
     for col, value in enumerate(("model", "Part No", "PO Remain", "Vendor"), start=1):
         write_text_cell(ws.cell(4, col), value)
     _write_period_header(ws, periods)
@@ -104,11 +119,48 @@ def write_eta_report(output_path: Path, periods: Sequence[Any], rows: Sequence[E
         ws.column_dimensions[get_column_letter(col)].width = 13
     autosize(ws, maximum=28)
 
+
+def write_eta_reports(
+    output_path: Path,
+    reports: Mapping[str, tuple[Sequence[Any], Sequence[EtaReportRow]]],
+) -> dict[str, int | Path | tuple[str, ...]]:
+    """Write one ETA worksheet for each source CTB worksheet."""
+    wb = Workbook()
+    first_ws = wb.active
+    first_ws.title = "_ETA_PLACEHOLDER"
+    used_titles: set[str] = set()
+    total_rows = 0
+    max_periods = 0
+    sheet_names: list[str] = []
+
+    for source_sheet, (periods, rows) in reports.items():
+        sheet_title = _safe_sheet_title(source_sheet, used_titles)
+        ws = first_ws if not sheet_names else wb.create_sheet()
+        ws.title = sheet_title
+        _write_eta_sheet(ws, periods, rows)
+        sheet_names.append(sheet_title)
+        total_rows += len(rows)
+        max_periods = max(max_periods, len(periods))
+
+    if not sheet_names:
+        first_ws.title = ETA_SHEET_NAME
+        sheet_names.append(ETA_SHEET_NAME)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     unhide_workbook_columns(wb)
     wb.save(output_path)
     return {
         "output": output_path,
-        "rows": len(rows),
-        "periods": len(periods),
+        "rows": total_rows,
+        "periods": max_periods,
+        "sheets": tuple(sheet_names),
+    }
+
+
+def write_eta_report(output_path: Path, periods: Sequence[Any], rows: Sequence[EtaReportRow]) -> dict[str, int | Path]:
+    result = write_eta_reports(output_path, {ETA_SHEET_NAME: (periods, rows)})
+    return {
+        "output": result["output"],
+        "rows": result["rows"],
+        "periods": result["periods"],
     }

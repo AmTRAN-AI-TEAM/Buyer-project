@@ -2272,8 +2272,9 @@ def run_avtc_ctb_report(
             "不使用外部 DPS/PP，保留輸入 CTB 的工作表/格式）"
         )
         log(
-            "  ETA 日期規則    ：先清空所有 ETA；以 Demand、Other、初始 Balance"
-            "重算第一個負 Balance，再依類別往前回推；無負值則留白"
+            "  ETA 日期規則    ：各 CTB sheet 從第一個可見期間開始；只清除可見區 ETA，"
+            "以 Demand、Other、初始 Balance 重算 Balance；每次找到負值就依類別往前回推補入 ETA，"
+            "再重新計算後續負值；隱藏歷史區保留，無負值則留白"
         )
         log(
             "  ETA 類別規則    ："
@@ -2293,10 +2294,13 @@ def run_avtc_ctb_report(
             f"Balance {info['balance_rows']} 列，"
             f"期間 {info['periods']} 欄"
         )
+        if info.get("template_sheets"):
+            log(f"  處理 CTB sheets ：{', '.join(info['template_sheets'])}")
         log(f"  產出檔          ：{out_path}")
         log(
             f"  ETA 產出檔      ：{info['eta_output']}（"
-            f"{info['eta_report_rows']} 列，期間 {info['eta_report_periods']} 欄）"
+            f"{info['eta_report_rows']} 列，期間 {info['eta_report_periods']} 欄，"
+            f"分頁 {', '.join(info.get('eta_report_sheets', ())) or '無'}）"
         )
         if args.compare:
             warn(f"{title} 目前尚未支援 CTB 逐格對帳，已略過 --compare。")
@@ -2537,15 +2541,15 @@ def run_ctb_report(
             )
         else:
             log(
-                "  ETA 日期規則    ：先以 ETA 全部為空計算 Balance；從第一個負值期間"
-                "依 E 欄類型往前回推，無負值則全部留白"
+                "  ETA 日期規則    ：先以 ETA 全部為空計算 Balance；每次從目前第一個負值期間"
+                "依 E 欄類型往前回推補入 ETA，再重新計算後續負值，直到沒有可處理負值"
             )
             log(
                 "  ETA 提前天數    ："
                 f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
                 f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
                 f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
-                "ETA 數量填入第一個負 Balance 的絕對值並集中於同一格"
+                "每次 ETA 數量填入當次負 Balance 的絕對值，可在同一料號產生多筆 ETA"
             )
             log("  MOQ             ：保留 CTB 版型內容，目前不參與 ETA 計算")
         log(f"  產出檔          ：{out_path}")

@@ -52,8 +52,8 @@
 5. RAKEN `PO` 用 `行标签` 對應料號與 `Quantity Due`；Supplier site 會由 `ERP Price` 的 `Vendor Site` 帶入，Supplier 會由 `Vendor` 帶入。
 6. AVTC CTB 會依共同核心資料結構自動辨識，不要求固定欄位位置或固定版本。檔名需含 `CTB`，且至少有一個工作表名稱含 `CTB`；核心資料需能辨識日期期間、類別欄，以及 Demand / ETA / other / Balance 列。料號、Model、Vendor、PO 等欄位只用於 ETA 報表或保留資料，不參與核心排程判斷，也不要求 `BOM1`、`DPS`、`PP` 或 `DPS+PP` 工作表。
    產出時仍會依輸入資料的實際結構保留原始表頭、日期欄、列順序、公式與格式；固定欄位的舊版 CTB 會使用相容的公式與支援頁處理，其他 CTB 則使用自動辨識的核心欄位處理。
-7. AVTC ETA 先將所有 ETA 視為空白計算 Balance。若整個期間沒有負數，ETA 全部留白；若有負數，從第一個負 Balance 期間回推，
-   依類別使用 SET / `SET/AV BAR` = 14、SMT / `PD2` / `PD2&SET` = 28、JIT = 7 個日曆日，並將該負值的絕對值集中填入同一個 ETA 儲存格。未符合這些類別的值（例如 `呆料`、`#N/A`、`EX`）略過該群組，不替它排程。ETA 數量不再依 PO `Quantity Due` 計算，
+7. AVTC ETA 先將所有 ETA 視為空白計算 Balance。若有負數，從目前第一個負 Balance 期間回推，
+   依類別使用 SET / `SET/AV BAR` = 14、SMT / `PD2` / `PD2&SET` = 28、JIT = 7 個日曆日，並將該負值的絕對值填入 ETA；填入後會重新計算 Balance，繼續處理後續負數，因此同一料號可以產生多筆 ETA，直到沒有可處理的負值。未符合這些類別的值（例如 `呆料`、`#N/A`、`EX`）略過該群組，不替它排程。ETA 數量不再依 PO `Quantity Due` 計算，
    `MOQ` 暫時只保留版型內容、不參與計算。
 8. Balance row 會寫入 Excel 公式：第一期沿用既有起算邏輯，後續期間為上一期 Balance + 上一期 ETA - 本期 Demand - 本期 other；使用者開啟檔案後修改 ETA / other 數字，後續 Balance 會由 Excel 連動重算。
 9. 若 CTB 版型以週欄表示一整週，cutoff 日期會對應到涵蓋該日期的週欄；例如 `WK41` 的 `10/3-10/9` 會涵蓋 `2026-10-09`，不要求欄位日期必須等於週末日期。
@@ -67,7 +67,7 @@
 1. 每個客戶的 `CTB.xlsx` 成功產出時，會在同一個模式輸出資料夾額外產出獨立的 `ETA.xlsx`；AVTC 與 RAKEN 各自產出，不會合併成總表。
 2. ETA 報表不依賴外部模板檔，固定輸出 `model`、`Part No`、`PO Remain`、`Vendor` 與後續期間欄，版面參照現有 buyer ETA 檔。
 3. ETA 的期間欄與該客戶 CTB 使用的期間一致；AVTC 若套用 CTB 版型，ETA 也會沿用同一組版型期間。
-4. AVTC CTB-only 的 ETA 資料列與 `PO Remain` 直接取自輸入 CTB 的 ETA 列；排程數量則是第一個負 Balance 的絕對值，不依 PO 數量拆分。
+4. AVTC CTB-only 的 ETA 資料列與 `PO Remain` 直接取自輸入 CTB 的 ETA 列；每次排程數量是當次負 Balance 的絕對值，不依 PO 數量拆分；同一料號可能因後續再次出現負 Balance 而產生多個 ETA 期間。
 5. AVTC 的 `model` 取 CTB B 欄同義資訊，也就是 `BOM1` 的 `Model + USE` 彙總；`Part No` 取 CTB C 欄同義資訊；`Vendor` 優先使用 `BOM1` 的 `vendor` / `vender`，BOM1 找不到、空白或 `#N/A` 時，才 fallback 到符合條件的 CTB 版型既有 ETA row 的 Supplier site 對應短 vendor。
 6. RAKEN 的 `model` 由 `demand` / CTB 展開資料取得；`Part No` 取實際子件料號；`Vendor` 優先使用 `ERP Price` 的 `Vendor`，若 ERP 對不到才 fallback 到 `demand` 的 `VENDOR`。
 
@@ -457,7 +457,7 @@ AVTC 的 `CTB.xlsx` 在 `ctb` 模式直接由輸入 CTB 版型產出；RAKEN 使
 | AVTC DPS+PP 模式 | 只需要 DPS、PP 原始檔，不產出 CTB / ETA |
 | AVTC CTB 模式 | 只需要一份檔名含 `CTB`、且至少有一個工作表名稱含 `CTB` 的工作簿；程式會自動辨識日期期間、類別與 Demand/ETA/other/Balance 核心結構，不要求固定欄位位置 |
 | AVTC CTB 版型 | 保留原始表頭、日期欄、列順序、公式與格式；只清除 ETA 期間值，再依 Balance 排程填值 |
-| AVTC ETA | 先以 ETA 全空計算；第一個負 Balance 回推 SET/AV BAR=14、SMT/PD2/PD2&SET=28、JIT=7 天；未辨識類別略過，不參考 PO 數量或 MOQ |
+| AVTC ETA | 先以 ETA 全空計算；每次找到負 Balance 就回推 SET/AV BAR=14、SMT/PD2/PD2&SET=28、JIT=7 天並重新計算後續 Balance；未辨識類別略過，不參考 PO 數量或 MOQ |
 | RAKEN 參考檔 | 檔名不限，需為 `.xlsx` 且同時有 `demand`、`PO`；`CTB` sheet 可選。若多份符合會取修改時間最新者。有 CTB sheet 時沿用其版型並補 A/C/E/F/I；沒有 CTB sheet 時新建固定欄位標題版型 |
 | RAKEN demand 對應 | 使用 `demand` 的 `FG PN`、`PART_NO`、`Model`、`VENDOR`；沒有 CTB sheet 時也使用 `特别用量` 作為 F 欄與需求展開用量 |
 | RAKEN BOM | 先從本次 `DPS+PP` 有需求的成品料號對應 demand `FG PN`，再取該列 `PART_NO`。有 CTB sheet 時，若 `PART_NO` 是 CTB 複合群組，會依 CTB F 欄展開成實際子件；沒有 CTB sheet 時直接使用 demand `PART_NO` |
@@ -479,7 +479,7 @@ AVTC CTB-only 會保留輸入 CTB A:O 欄位內容，只有 ETA 期間欄會被�
 | 類別欄 | 決定提前天數：SET/AV BAR=14、SMT/PD2/PD2&SET=28、JIT=7；其他值略過 |
 | G MOQ | 保留內容，目前不參與計算 |
 | 列別欄 | 依辨識出的 Demand / ETA / other / Balance 列別分組，原樣保留 |
-| 日期期間欄 | 依輸入檔自動辨識日期期間欄，清除 ETA row 的既有數值，並在排程日填入第一個負 Balance 的絕對值 |
+| 日期期間欄 | 依輸入檔自動辨識日期期間欄，清除 ETA row 的既有數值，逐次在排程日填入當次負 Balance 的絕對值，直到沒有可處理負值 |
 
 RAKEN CTB 有 CTB sheet 時會沿用光學 CTB 版型；沒有 CTB sheet 時會新建固定欄位標題版型。A:J 與期間欄規則如下：
 

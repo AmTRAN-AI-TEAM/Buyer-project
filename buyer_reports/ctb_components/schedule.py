@@ -153,23 +153,19 @@ def avtc_eta_schedule_for_template_rows(
     initial_sum_cols: tuple[int, int] | None = None,
     period_start_col: int = AVTC_TEMPLATE_FIRST_PERIOD_COL,
 ) -> dict[int, list[float]]:
-    """Schedule the first negative Balance using SET/SMT/JIT lead days."""
+    """Schedule every reachable negative Balance using AVTC lead days.
+
+    After each ETA is added, Balance is projected again.  This lets a single
+    material receive more than one ETA when a later period still becomes
+    negative.  An ETA placed at or after the shortage period cannot change
+    that shortage under the CTB Balance formula, so the loop stops there.
+    """
     schedules = {row_idx: [0.0] * len(periods) for row_idx, _key, _eta_type in eta_rows}
     if not periods or not eta_rows:
         return schedules
 
     demand_values = list(demand) if demand is not None else [0.0] * len(periods)
     other_values = list(other) if other is not None else [0.0] * len(periods)
-    balance_values = _project_balance_values(
-        periods, demand_values, [0.0] * len(periods), other_values,
-        over_shortage, initial_sum_cols, period_start_col,
-    )
-    negative_idx = next(
-        (idx for idx, balance in enumerate(balance_values) if balance < 0),
-        None,
-    )
-    if negative_idx is None:
-        return schedules
 
     target_row = None
     lead_days = None
@@ -184,13 +180,41 @@ def avtc_eta_schedule_for_template_rows(
     if target_row is None or lead_days is None:
         return schedules
 
-    shortage_quantity = abs(numeric(balance_values[negative_idx]))
-    shortage_date = periods[negative_idx].start
-    if shortage_quantity <= 0 or shortage_date is None:
-        return schedules
-    target_idx = period_index_for_date(
-        periods, shortage_date - dt.timedelta(days=lead_days)
-    )
-    if target_idx is not None:
-        schedules[target_row][target_idx] = clean_number(shortage_quantity)
+    scheduled_eta = [0.0] * len(periods)
+    # Each successful iteration resolves the current first negative period or
+    # moves it later.  The guard also protects against malformed period data.
+    for _ in range(len(periods) + 1):
+        balance_values = _project_balance_values(
+            periods,
+            demand_values,
+            scheduled_eta,
+            other_values,
+            over_shortage,
+            initial_sum_cols,
+            period_start_col,
+        )
+        negative_idx = next(
+            (idx for idx, balance in enumerate(balance_values) if balance < 0),
+            None,
+        )
+        if negative_idx is None:
+            break
+
+        shortage_quantity = abs(numeric(balance_values[negative_idx]))
+        shortage_date = periods[negative_idx].start
+        if shortage_quantity <= 0 or shortage_date is None:
+            break
+        target_idx = period_index_for_date(
+            periods, shortage_date - dt.timedelta(days=lead_days)
+        )
+        if target_idx is None:
+            break
+
+        schedules[target_row][target_idx] += clean_number(shortage_quantity)
+        scheduled_eta[target_idx] += shortage_quantity
+
+        # In the Balance formula an ETA in period N first affects period N+1.
+        # It cannot repair a shortage in the same or an earlier period.
+        if target_idx >= negative_idx:
+            break
     return schedules

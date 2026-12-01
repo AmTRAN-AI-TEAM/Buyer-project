@@ -215,9 +215,33 @@ class BuyerReportsApp:
         tk.Button(button_bar, text="返回上一步", command=self._back, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
         self.rescan_button = tk.Button(button_bar, text="重新檢查", command=self._start_source_check, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
         self.rescan_button.pack(side="left", padx=(8, 0))
-        self.start_button = tk.Button(button_bar, text="確認無誤，開始執行", command=self._start, width=24, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", state="disabled", font=("Microsoft JhengHei UI", 10, "bold"))
+        self.start_button = tk.Button(button_bar, text="確認無誤，開始執行", command=self._start, width=24, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
         self.start_button.pack(side="left", padx=(8, 0))
+        self._set_start_button_state(False)
         self._start_source_check()
+
+    def _set_start_button_state(self, enabled: bool) -> None:
+        """Apply an obvious enabled/disabled appearance to the run button."""
+        if enabled:
+            self.start_button.configure(
+                state="normal",
+                bg=NAVY,
+                fg="white",
+                activebackground=GOLD,
+                activeforeground="white",
+                disabledforeground="#777777",
+                cursor="hand2",
+            )
+        else:
+            self.start_button.configure(
+                state="disabled",
+                bg="#c7c7c7",
+                fg="#777777",
+                activebackground="#c7c7c7",
+                activeforeground="#777777",
+                disabledforeground="#777777",
+                cursor="arrow",
+            )
 
     def _register_drop_target(self, widget: tk.Widget) -> None:
         if DND_FILES is None or not hasattr(widget, "drop_target_register"):
@@ -289,7 +313,7 @@ class BuyerReportsApp:
         if self.running:
             return
         self._render_checks(())
-        self.start_button.configure(state="disabled")
+        self._set_start_button_state(False)
         self.rescan_button.configure(state="disabled")
 
         def worker() -> None:
@@ -305,7 +329,7 @@ class BuyerReportsApp:
         self._render_checks(checks)
         self.rescan_button.configure(state="normal")
         can_start = bool(checks) and not any(item.blocks_run for item in checks)
-        self.start_button.configure(state="normal" if can_start else "disabled")
+        self._set_start_button_state(can_start)
         self._set_check_message("格式檢查完成，可以開始執行。" if can_start else "格式檢查未通過，請依上方原因修正後重新檢查。", GREEN if can_start else RED)
 
     def _back(self) -> None:

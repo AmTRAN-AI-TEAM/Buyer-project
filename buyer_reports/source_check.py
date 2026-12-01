@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from .ctb import workbook_is_avtc_schedulable_template
+from .ctb import validate_avtc_ctb_date_order, workbook_is_avtc_schedulable_template
 from .common import load_sheet_detection_config
 from .dps import read_dps_data
 from .pp import read_pp_data
@@ -116,7 +116,24 @@ def _check_pp(folder: Path, config: dict) -> SourceCheck:
 
 def _check_ctb(folder: Path) -> SourceCheck:
     candidates = _excel_files(folder)
-    valid = [path for path in candidates if workbook_is_avtc_schedulable_template(path)]
+    valid: list[Path] = []
+    date_errors: list[str] = []
+    for path in candidates:
+        if not workbook_is_avtc_schedulable_template(path):
+            continue
+        errors = validate_avtc_ctb_date_order(path)
+        if errors:
+            date_errors.append(f"{path.name}：" + "；".join(errors))
+            continue
+        valid.append(path)
+    if date_errors:
+        return SourceCheck(
+            "ctb",
+            "CTB 排程原檔",
+            "error",
+            "日期期間順序錯誤，請修正後重新檢查：" + "；".join(date_errors),
+            tuple(candidates),
+        )
     if valid:
         return SourceCheck(
             "ctb",
