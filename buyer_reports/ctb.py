@@ -1221,6 +1221,157 @@ def _save_ctb_workbook_checked(wb: Workbook, output_path: Path) -> None:
             temporary_path.unlink()
 
 
+def _ctb_sheet_part(source_zip: zipfile.ZipFile, sheet_name: str) -> str:
+    """Return the XLSX package part for a worksheet name."""
+    workbook_root = ET.fromstring(source_zip.read("xl/workbook.xml"))
+    rels_root = ET.fromstring(source_zip.read("xl/_rels/workbook.xml.rels"))
+    sheet_node = next(
+        (
+            node
+            for node in workbook_root.iter()
+            if _xml_local_name(node.tag) == "sheet"
+            and node.attrib.get("name") == sheet_name
+        ),
+        None,
+    )
+    if sheet_node is None:
+        raise SystemExit(f"XLSX 找不到 CTB 工作表：{sheet_name}")
+    rel_id = sheet_node.attrib.get(f"{{{_OOXML_REL_NS}}}id")
+    relationship = next(
+        (node for node in rels_root if node.attrib.get("Id") == rel_id),
+        None,
+    )
+    if relationship is None:
+        raise SystemExit(f"XLSX 找不到 CTB 工作表的 relationship：{sheet_name}")
+    return _workbook_rel_target_part(relationship.attrib.get("Target", ""))
+
+
+def _set_workbook_recalculation(workbook_bytes: bytes) -> bytes:
+    """Set recalculation flags without rebuilding the workbook package."""
+    workbook_root = ET.fromstring(workbook_bytes)
+    calc_tag = f"{{{_OOXML_MAIN_NS}}}calcPr"
+    calc_node = next((node for node in workbook_root if node.tag == calc_tag), None)
+    if calc_node is None:
+        calc_node = ET.SubElement(workbook_root, calc_tag)
+    calc_node.attrib.update(
+        {
+            "calcMode": "auto",
+            "fullCalcOnLoad": "1",
+            "forceFullCalc": "1",
+        }
+    )
+    ET.register_namespace("", _OOXML_MAIN_NS)
+    ET.register_namespace("r", _OOXML_REL_NS)
+    return ET.tostring(workbook_root, encoding="utf-8", xml_declaration=True)
+
+
+def _patch_ctb_eta_sheet_xml(
+    sheet_bytes: bytes,
+    updates: Mapping[tuple[int, int], float | None],
+) -> bytes:
+    """Clear and write ETA cells while leaving the rest of the sheet intact."""
+    sheet_root = ET.fromstring(sheet_bytes)
+    cell_tag = f"{{{_OOXML_MAIN_NS}}}c"
+    row_tag = f"{{{_OOXML_MAIN_NS}}}row"
+    value_tag = f"{{{_OOXML_MAIN_NS}}}v"
+    rows = {
+        int(row.attrib["r"]): row
+        for row in sheet_root.iter(row_tag)
+        if row.attrib.get("r", "").isdigit()
+    }
+
+    for (row_number, column_number), value in updates.items():
+        row = rows.get(row_number)
+        if row is None:
+            raise SystemExit(f"CTB 工作表找不到 ETA 列：第 {row_number} 列")
+        cell_ref = _cell_ref(row_number, column_number)
+        cell = next(
+            (node for node in row if node.tag == cell_tag and node.attrib.get("r") == cell_ref),
+            None,
+        )
+        if cell is None:
+            cell = ET.Element(cell_tag, {"r": cell_ref})
+            insert_at = len(row)
+            for index, node in enumerate(row):
+                if node.tag != cell_tag:
+                    continue
+                existing_ref = node.attrib.get("r", "")
+                match = re.match(r"([A-Z]+)", existing_ref)
+                if match and column_index_from_string(match.group(1)) > column_number:
+                    insert_at = index
+                    break
+            row.insert(insert_at, cell)
+
+        for child in list(cell):
+            cell.remove(child)
+        cell.attrib.pop("t", None)
+        if value is not None:
+            ET.SubElement(cell, value_tag).text = str(clean_number(float(value)))
+
+    ET.register_namespace("", _OOXML_MAIN_NS)
+    ET.register_namespace("r", _OOXML_REL_NS)
+    return ET.tostring(sheet_root, encoding="utf-8", xml_declaration=True)
+
+
+def _save_flexible_ctb_with_patched_eta(
+    source_path: Path,
+    output_path: Path,
+    sheet_name: str,
+    updates: Mapping[tuple[int, int], float | None],
+) -> None:
+    """Copy the original XLSX and patch only CTB ETA cells.
+
+    The flexible AVTC CTB input contains Excel-specific features that should
+    not be reconstructed by openpyxl.  Keeping every original package member
+    avoids changing drawings, comments, formatting, and other workbook parts.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(
+        f".{output_path.stem}.tmp{output_path.suffix}"
+    )
+    try:
+        if temporary_path.exists():
+            temporary_path.unlink()
+        with zipfile.ZipFile(source_path, "r") as source_zip:
+            sheet_part = _ctb_sheet_part(source_zip, sheet_name)
+            patched_sheet = _patch_ctb_eta_sheet_xml(
+                source_zip.read(sheet_part),
+                updates,
+            )
+            patched_workbook = _set_workbook_recalculation(
+                source_zip.read("xl/workbook.xml")
+            )
+            with zipfile.ZipFile(temporary_path, "w") as output_zip:
+                for info in source_zip.infolist():
+                    if info.filename == sheet_part:
+                        data = patched_sheet
+                    elif info.filename == "xl/workbook.xml":
+                        data = patched_workbook
+                    else:
+                        data = source_zip.read(info)
+                    output_zip.writestr(info, data)
+
+        with zipfile.ZipFile(temporary_path) as archive:
+            broken_member = archive.testzip()
+            if broken_member is not None:
+                raise OSError(f"輸出 XLSX 封裝校驗失敗：{broken_member}")
+        check_wb = load_workbook(
+            temporary_path,
+            read_only=True,
+            data_only=False,
+            keep_links=False,
+        )
+        try:
+            if sheet_name not in check_wb.sheetnames:
+                raise OSError(f"輸出 XLSX 找不到 CTB 工作表：{sheet_name}")
+        finally:
+            check_wb.close()
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _write_header(ws, periods: Sequence[Period]) -> int:
     static_headers = [
         "Category", "model", "Part No", "", "Code", "",
@@ -2487,14 +2638,11 @@ def _generate_flexible_avtc_ctb_from_template(
 ) -> dict:
     """Schedule alternate buyer CTB layouts using only their core rows."""
     values_wb = load_workbook(template_path, data_only=True, keep_links=False)
-    formula_wb = load_workbook(template_path, data_only=False, keep_links=False)
     try:
         sheet_name = _ctb_template_sheet_name(values_wb)
-        formula_name = _ctb_template_sheet_name(formula_wb)
-        if sheet_name is None or formula_name is None:
+        if sheet_name is None:
             raise SystemExit(f"{template_path.name} 內找不到 CTB 工作表")
         values_ws = values_wb[sheet_name]
-        formula_ws = formula_wb[formula_name]
         layout = _detect_flexible_avtc_layout(values_ws)
         if layout is None:
             raise SystemExit(f"{template_path.name} 找不到可排程的 CTB 核心欄位")
@@ -2515,11 +2663,11 @@ def _generate_flexible_avtc_ctb_from_template(
         po_col = layout.get("po_col")
         template_parts: set[str] = set()
         eta_report_rows: list[EtaReportRow] = []
+        eta_updates: dict[tuple[int, int], float | None] = {}
         demand_rows = eta_rows = other_rows = balance_rows = 0
         scheduled_groups = 0
         skipped_categories: Counter[str] = Counter()
 
-        formula_wb.active = formula_wb.index(formula_ws)
         for group_rows in _flexible_group_rows(values_ws, layout):
             demand_row_indices = [
                 row
@@ -2578,12 +2726,12 @@ def _generate_flexible_avtc_ctb_from_template(
 
             for row in eta_row_indices:
                 for col, _period in period_columns:
-                    formula_ws.cell(row, col).value = None
+                    eta_updates[(row, col)] = None
                 schedule = schedules.get(row, [0.0] * len(periods))
                 for index, (col, _period) in enumerate(period_columns):
                     value = schedule[index] if index < len(schedule) else 0.0
                     if value:
-                        write_number_cell(formula_ws.cell(row, col), clean_number(value))
+                        eta_updates[(row, col)] = clean_number(value)
 
                 part_value = (
                     _cell_text(values_ws.cell(row, part_col).value)
@@ -2613,10 +2761,14 @@ def _generate_flexible_avtc_ctb_from_template(
             other_rows += len(other_row_indices)
             balance_rows += len(balance_row_indices)
 
-        _enable_formula_recalculation(formula_wb)
-        unhide_workbook_columns(formula_wb)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        _save_ctb_workbook_checked(formula_wb, output_path)
+        _save_flexible_ctb_with_patched_eta(
+            template_path,
+            output_path,
+            sheet_name,
+            eta_updates,
+        )
+        template_rows = values_ws.max_row
 
         eta_info: dict[str, int | Path | None] = {
             "output": None,
@@ -2629,7 +2781,6 @@ def _generate_flexible_avtc_ctb_from_template(
             eta_info = write_eta_report(eta_output_path, periods, eta_report_rows)
     finally:
         values_wb.close()
-        formula_wb.close()
 
     return {
         "mode": "flexible-template",
@@ -2639,7 +2790,7 @@ def _generate_flexible_avtc_ctb_from_template(
         "other_rows": other_rows,
         "balance_rows": balance_rows,
         "periods": len(periods),
-        "template_rows": values_ws.max_row,
+        "template_rows": template_rows,
         "template_source": template_path,
         "template_sheet": sheet_name,
         "eta_periods": tuple(periods),
