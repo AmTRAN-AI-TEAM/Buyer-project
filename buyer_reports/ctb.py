@@ -1866,68 +1866,21 @@ def _save_fixed_ctb_with_patched_eta(
                 source_workbook,
                 sheet_name_map,
             )
-            patched_workbook = re.sub(
-                rb"<externalReferences\b[^>]*/>|<externalReferences\b[^>]*>.*?</externalReferences>",
-                b"",
-                patched_workbook,
-                flags=re.DOTALL,
-            )
-            patched_workbook = _set_workbook_recalculation(patched_workbook)
-
-            workbook_rels = source_zip.read("xl/_rels/workbook.xml.rels")
-            patched_workbook_rels, dropped_parts = _remove_ctb_external_link_relationships(
-                workbook_rels
-            )
-            for part_name in tuple(dropped_parts):
-                part = Path(part_name)
-                dropped_parts.add(
-                    posixpath.join(
-                        part.parent.as_posix(),
-                        "_rels",
-                        f"{part.name}.rels",
-                    )
-                )
-            patched_content_types = _remove_ctb_external_link_content_types(
-                source_zip.read("[Content_Types].xml"),
-                dropped_parts,
-            )
-            patched_styles, dxf_id = _append_ctb_negative_dxf(
-                source_zip.read("xl/styles.xml")
-            )
-            worksheet_parts = {
-                info.filename
-                for info in source_zip.infolist()
-                if info.filename.startswith("xl/worksheets/")
-                and info.filename.endswith(".xml")
-            }
+            # Keep the original OOXML package intact.  In particular, do not
+            # remove external links or rewrite unrelated worksheets/styles:
+            # Excel is stricter than openpyxl about package relationships and
+            # worksheet extension ordering.  Only the public sheet name and
+            # the required ETA cells are changed below.
 
             with zipfile.ZipFile(temporary_path, "w") as output_zip:
                 for info in source_zip.infolist():
-                    if info.filename in dropped_parts:
-                        continue
                     if info.filename == "xl/workbook.xml":
                         data = patched_workbook
-                    elif info.filename == "xl/_rels/workbook.xml.rels":
-                        data = patched_workbook_rels
-                    elif info.filename == "[Content_Types].xml":
-                        data = patched_content_types
-                    elif info.filename == "xl/styles.xml":
-                        data = patched_styles
-                    elif info.filename in worksheet_parts:
-                        data = _patch_ctb_worksheet_formula_references(
+                    elif info.filename == ctb_part:
+                        data = _patch_ctb_eta_sheet_xml(
                             source_zip.read(info),
-                            sheet_names,
-                            sheet_name_map,
+                            updates,
                         )
-                        data = _patch_ctb_worksheet_visibility(data)
-                        if info.filename == ctb_part:
-                            data = _patch_ctb_eta_sheet_xml(data, updates)
-                            data = _append_ctb_negative_formatting(
-                                data,
-                                balance_rows,
-                                period_columns,
-                                dxf_id,
-                            )
                     else:
                         data = source_zip.read(info)
                     output_zip.writestr(info, data)
