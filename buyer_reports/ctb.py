@@ -1305,22 +1305,202 @@ def _ctb_sheet_part(source_zip: zipfile.ZipFile, sheet_name: str) -> str:
 
 
 def _set_workbook_recalculation(workbook_bytes: bytes) -> bytes:
-    """Set recalculation flags without rebuilding the workbook package."""
-    workbook_root = ET.fromstring(workbook_bytes)
-    calc_tag = f"{{{_OOXML_MAIN_NS}}}calcPr"
-    calc_node = next((node for node in workbook_root if node.tag == calc_tag), None)
-    if calc_node is None:
-        calc_node = ET.SubElement(workbook_root, calc_tag)
-    calc_node.attrib.update(
-        {
-            "calcMode": "auto",
-            "fullCalcOnLoad": "1",
-            "forceFullCalc": "1",
-        }
+    """Set recalculation flags without rebuilding the workbook XML.
+
+    ``workbook.xml`` can contain Excel markup-compatibility content such as
+    ``mc:AlternateContent``.  Re-serializing it with ``ElementTree`` changes
+    namespace prefixes and can leave prefixes referenced by ``mc:Ignorable``
+    or ``Requires`` undeclared.  Excel rejects that package even though
+    openpyxl and LibreOffice may still read it.  Patch only the ``calcPr``
+    element so every original byte outside the requested attributes remains
+    untouched.
+    """
+    calc_match = re.search(
+        rb"<calcPr\b[^>]*(?:/>|>.*?</calcPr>)",
+        workbook_bytes,
+        flags=re.DOTALL,
     )
-    ET.register_namespace("", _OOXML_MAIN_NS)
-    ET.register_namespace("r", _OOXML_REL_NS)
-    return ET.tostring(workbook_root, encoding="utf-8", xml_declaration=True)
+    attributes = {
+        b"calcMode": b"auto",
+        b"fullCalcOnLoad": b"1",
+        b"forceFullCalc": b"1",
+    }
+    if calc_match is None:
+        closing_tag = b"</workbook>"
+        closing_index = workbook_bytes.rfind(closing_tag)
+        if closing_index < 0:
+            raise SystemExit("XLSX workbook.xml 找不到結尾標籤")
+        calc_xml = b'<calcPr calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>'
+        return (
+            workbook_bytes[:closing_index]
+            + calc_xml
+            + workbook_bytes[closing_index:]
+        )
+
+    calc_xml = calc_match.group(0)
+    for name, value in attributes.items():
+        attr_pattern = re.compile(
+            rb"(\s+)" + re.escape(name) + rb"=(['\"])(.*?)\2"
+        )
+        replacement = rb"\g<1>" + name + rb"=\g<2>" + value + rb"\g<2>"
+        if attr_pattern.search(calc_xml):
+            calc_xml = attr_pattern.sub(replacement, calc_xml, count=1)
+            continue
+
+        close = b"/>" if calc_xml.rstrip().endswith(b"/>") else b">"
+        close_index = calc_xml.rfind(close)
+        if close_index < 0:
+            raise SystemExit("XLSX workbook.xml 的 calcPr 標籤格式錯誤")
+        calc_xml = (
+            calc_xml[:close_index]
+            + b" "
+            + name
+            + b'="'
+            + value
+            + b'"'
+            + calc_xml[close_index:]
+        )
+
+    return (
+        workbook_bytes[:calc_match.start()]
+        + calc_xml
+        + workbook_bytes[calc_match.end():]
+    )
+
+
+_XML_ROW_RE = re.compile(
+    rb"<row\b[^>]*\br=(['\"])(?P<row>\d+)\1[^>]*>(?P<body>.*?)</row>",
+    flags=re.DOTALL,
+)
+_XML_CELL_RE = re.compile(
+    rb"<c\b[^<>]*?\br=(['\"])(?P<ref>[A-Z]+\d+)\1[^<>]*?(?:/>|>.*?</c>)",
+    flags=re.DOTALL,
+)
+_XML_VALUE_RE = re.compile(
+    rb"<v\b[^>]*(?:/>|>.*?</v>)",
+    flags=re.DOTALL,
+)
+_XML_CELL_TYPE_RE = re.compile(rb"\s+t=(['\"])[^'\"]*\1")
+
+
+def _xml_cell_match(body: bytes, cell_ref: str) -> re.Match[bytes] | None:
+    target = cell_ref.upper().encode("ascii")
+    return next(
+        (
+            match
+            for match in _XML_CELL_RE.finditer(body)
+            if match.group("ref").upper() == target
+        ),
+        None,
+    )
+
+
+def _xml_cell_column(cell_ref: str) -> int:
+    match = re.match(r"([A-Z]+)", cell_ref.upper())
+    if match is None:
+        raise SystemExit(f"XLSX 儲存格位置無效：{cell_ref}")
+    return column_index_from_string(match.group(1))
+
+
+def _xml_cell_opening(cell_xml: bytes) -> tuple[bytes, bytes]:
+    opening_end = cell_xml.find(b">")
+    if opening_end < 0:
+        raise SystemExit("XLSX worksheet 儲存格標籤格式錯誤")
+    opening = cell_xml[: opening_end + 1]
+    if opening.rstrip().endswith(b"/>"):
+        opening = opening.rstrip()[:-2] + b">"
+        closing = b"</c>"
+    else:
+        closing = b"</c>"
+    return _XML_CELL_TYPE_RE.sub(b"", opening, count=1), closing
+
+
+def _replace_xml_cell_value(
+    body: bytes,
+    cell_match: re.Match[bytes],
+    value: float | None,
+) -> bytes:
+    cell_xml = cell_match.group(0)
+    opening, closing = _xml_cell_opening(cell_xml)
+    value_xml = b"" if value is None else (
+        b"<v>" + str(clean_number(float(value))).encode("ascii") + b"</v>"
+    )
+    replacement = opening + value_xml + closing
+    return body[: cell_match.start()] + replacement + body[cell_match.end() :]
+
+
+def _replace_xml_formula_cache(
+    body: bytes,
+    cell_match: re.Match[bytes],
+    value: float | None,
+) -> bytes:
+    cell_xml = cell_match.group(0)
+    opening, closing = _xml_cell_opening(cell_xml)
+    if cell_xml.rstrip().endswith(b"/>"):
+        inner = b""
+    else:
+        opening_end = cell_xml.find(b">")
+        inner = cell_xml[opening_end + 1 : -len(b"</c>")]
+    value_matches = list(_XML_VALUE_RE.finditer(inner))
+    value_xml = b"" if value is None else (
+        b"<v>" + str(clean_number(float(value))).encode("ascii") + b"</v>"
+    )
+    if value_matches:
+        first_start = value_matches[0].start()
+        for value_match in reversed(value_matches):
+            inner = inner[: value_match.start()] + inner[value_match.end() :]
+        if value_xml:
+            inner = inner[:first_start] + value_xml + inner[first_start:]
+    elif value_xml:
+        inner += value_xml
+    replacement = opening + inner + closing
+    return body[: cell_match.start()] + replacement + body[cell_match.end() :]
+
+
+def _insert_xml_cell(
+    body: bytes,
+    cell_ref: str,
+    value: float | None,
+) -> bytes:
+    value_xml = b"" if value is None else (
+        b"<v>" + str(clean_number(float(value))).encode("ascii") + b"</v>"
+    )
+    new_cell = (
+        b'<c r="'
+        + cell_ref.encode("ascii")
+        + b'">'
+        + value_xml
+        + b"</c>"
+    )
+    target_column = _xml_cell_column(cell_ref)
+    for cell_match in _XML_CELL_RE.finditer(body):
+        existing_ref = cell_match.group("ref").decode("ascii")
+        if _xml_cell_column(existing_ref) > target_column:
+            return body[: cell_match.start()] + new_cell + body[cell_match.start() :]
+    return body + new_cell
+
+
+def _patch_xml_row(
+    body: bytes,
+    updates: Mapping[tuple[int, int], float | None],
+    cached_values: Mapping[tuple[int, int], float | None],
+    row_number: int,
+) -> bytes:
+    for (_row, column_number), value in sorted(updates.items()):
+        cell_ref = _cell_ref(row_number, column_number)
+        cell_match = _xml_cell_match(body, cell_ref)
+        if cell_match is None:
+            body = _insert_xml_cell(body, cell_ref, value)
+        else:
+            body = _replace_xml_cell_value(body, cell_match, value)
+
+    for (_row, column_number), value in sorted(cached_values.items()):
+        cell_ref = _cell_ref(row_number, column_number)
+        cell_match = _xml_cell_match(body, cell_ref)
+        if cell_match is None:
+            raise SystemExit(f"CTB 工作表找不到公式儲存格：{cell_ref}")
+        body = _replace_xml_formula_cache(body, cell_match, value)
+    return body
 
 
 def _patch_ctb_eta_sheet_xml(
@@ -1328,71 +1508,47 @@ def _patch_ctb_eta_sheet_xml(
     updates: Mapping[tuple[int, int], float | None],
     cached_values: Mapping[tuple[int, int], float | None] | None = None,
 ) -> bytes:
-    """Patch ETA cells and formula caches while preserving the sheet XML.
+    """Patch ETA cells and formula caches without re-serializing the sheet.
 
     ETA cells are replaced completely because they are the values generated by
     the scheduler.  Formula cells keep their ``<f>`` node; only their cached
     ``<v>`` result is refreshed.  This lets Excel display the new Balance
-    immediately while the original workbook package remains intact.
+    immediately while the original worksheet XML, prefixes, and extensions
+    remain intact.
     """
-    sheet_root = ET.fromstring(sheet_bytes)
-    cell_tag = f"{{{_OOXML_MAIN_NS}}}c"
-    row_tag = f"{{{_OOXML_MAIN_NS}}}row"
-    value_tag = f"{{{_OOXML_MAIN_NS}}}v"
-    rows = {
-        int(row.attrib["r"]): row
-        for row in sheet_root.iter(row_tag)
-        if row.attrib.get("r", "").isdigit()
+    grouped_updates: dict[int, dict[tuple[int, int], float | None]] = defaultdict(dict)
+    for key, value in updates.items():
+        grouped_updates[key[0]][key] = value
+    grouped_cached: dict[int, dict[tuple[int, int], float | None]] = defaultdict(dict)
+    for key, value in (cached_values or {}).items():
+        grouped_cached[key[0]][key] = value
+
+    row_matches = {
+        int(match.group("row")): match
+        for match in _XML_ROW_RE.finditer(sheet_bytes)
     }
-
-    for (row_number, column_number), value in updates.items():
-        row = rows.get(row_number)
-        if row is None:
+    all_rows = set(grouped_updates) | set(grouped_cached)
+    for row_number in all_rows:
+        if row_number not in row_matches:
             raise SystemExit(f"CTB 工作表找不到 ETA 列：第 {row_number} 列")
-        cell_ref = _cell_ref(row_number, column_number)
-        cell = next(
-            (node for node in row if node.tag == cell_tag and node.attrib.get("r") == cell_ref),
-            None,
+
+    # Work backwards so replacing one row body never invalidates the offsets
+    # of rows that still need to be patched.
+    for row_number in sorted(all_rows, reverse=True):
+        row_match = row_matches[row_number]
+        body = row_match.group("body")
+        patched_body = _patch_xml_row(
+            body,
+            grouped_updates[row_number],
+            grouped_cached[row_number],
+            row_number,
         )
-        if cell is None:
-            cell = ET.Element(cell_tag, {"r": cell_ref})
-            insert_at = len(row)
-            for index, node in enumerate(row):
-                if node.tag != cell_tag:
-                    continue
-                existing_ref = node.attrib.get("r", "")
-                match = re.match(r"([A-Z]+)", existing_ref)
-                if match and column_index_from_string(match.group(1)) > column_number:
-                    insert_at = index
-                    break
-            row.insert(insert_at, cell)
-
-        for child in list(cell):
-            cell.remove(child)
-        cell.attrib.pop("t", None)
-        if value is not None:
-            ET.SubElement(cell, value_tag).text = str(clean_number(float(value)))
-
-    for (row_number, column_number), value in (cached_values or {}).items():
-        row = rows.get(row_number)
-        if row is None:
-            raise SystemExit(f"CTB 工作表找不到公式列：第 {row_number} 列")
-        cell_ref = _cell_ref(row_number, column_number)
-        cell = next(
-            (node for node in row if node.tag == cell_tag and node.attrib.get("r") == cell_ref),
-            None,
+        sheet_bytes = (
+            sheet_bytes[: row_match.start("body")]
+            + patched_body
+            + sheet_bytes[row_match.end("body") :]
         )
-        if cell is None:
-            raise SystemExit(f"CTB 工作表找不到公式儲存格：{cell_ref}")
-        for child in list(cell):
-            if child.tag == value_tag:
-                cell.remove(child)
-        if value is not None:
-            ET.SubElement(cell, value_tag).text = str(clean_number(float(value)))
-
-    ET.register_namespace("", _OOXML_MAIN_NS)
-    ET.register_namespace("r", _OOXML_REL_NS)
-    return ET.tostring(sheet_root, encoding="utf-8", xml_declaration=True)
+    return sheet_bytes
 
 
 def _save_flexible_ctb_with_patched_eta(
