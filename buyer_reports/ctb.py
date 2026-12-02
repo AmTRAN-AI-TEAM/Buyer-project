@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+from html import escape as html_escape
+from html import unescape as html_unescape
 import os
 import posixpath
 import re
@@ -1551,6 +1553,407 @@ def _patch_ctb_eta_sheet_xml(
     return sheet_bytes
 
 
+_XML_CELL_FORMULA_RE = re.compile(
+    rb"<f\b[^>]*>(?P<body>.*?)</f>",
+    flags=re.DOTALL,
+)
+_XML_RELATIONSHIP_RE = re.compile(
+    rb"<Relationship\b[^>]*/>",
+    flags=re.DOTALL,
+)
+_XML_CONTENT_TYPE_OVERRIDE_RE = re.compile(
+    rb"<Override\b[^>]*/>",
+    flags=re.DOTALL,
+)
+
+
+def _rewrite_ctb_formula_text(
+    formula: str,
+    sheet_names: set[str],
+    sheet_name_map: Mapping[str, str],
+) -> tuple[str, bool]:
+    """Rewrite embedded workbook references and report unresolved links."""
+    unresolved = False
+
+    def replace_external(match: re.Match[str]) -> str:
+        nonlocal unresolved
+        external_sheet = match.group(2)
+        if external_sheet in sheet_names:
+            return f"'{external_sheet}'!"
+        unresolved = True
+        return match.group(0)
+
+    updated = re.sub(r"\[([^\]]+)\]([^!]+)!", replace_external, formula)
+    for old_name, new_name in sheet_name_map.items():
+        updated = updated.replace(f"'{old_name}'!", f"'{new_name}'!")
+        updated = updated.replace(f"{old_name}!", f"{new_name}!")
+    return updated, unresolved
+
+
+def _patch_ctb_worksheet_formula_references(
+    sheet_bytes: bytes,
+    sheet_names: set[str],
+    sheet_name_map: Mapping[str, str],
+) -> bytes:
+    """Patch formula references without reserializing worksheet XML."""
+
+    def replace_cell(cell_match: re.Match[bytes]) -> bytes:
+        cell_xml = cell_match.group(0)
+        formula_matches = list(_XML_CELL_FORMULA_RE.finditer(cell_xml))
+        if not formula_matches:
+            return cell_xml
+
+        patched = cell_xml
+        for formula_match in reversed(formula_matches):
+            formula = html_unescape(
+                formula_match.group("body").decode("utf-8", errors="replace")
+            )
+            updated, unresolved = _rewrite_ctb_formula_text(
+                formula,
+                sheet_names,
+                sheet_name_map,
+            )
+            if unresolved:
+                opening, closing = _xml_cell_opening(cell_xml)
+                return opening + closing
+            if updated == formula:
+                continue
+            escaped = html_escape(updated, quote=False).encode("utf-8")
+            replacement = (
+                formula_match.group(0)[: formula_match.start("body") - formula_match.start()]
+                + escaped
+                + formula_match.group(0)[formula_match.end("body") - formula_match.start() :]
+            )
+            patched = (
+                patched[: formula_match.start()]
+                + replacement
+                + patched[formula_match.end() :]
+            )
+        return patched
+
+    return _XML_CELL_RE.sub(replace_cell, sheet_bytes)
+
+
+def _patch_ctb_sheet_name(
+    workbook_bytes: bytes,
+    sheet_name_map: Mapping[str, str],
+) -> bytes:
+    for old_name, new_name in sheet_name_map.items():
+        old_bytes = old_name.encode("utf-8")
+        new_bytes = new_name.encode("utf-8")
+        pattern = re.compile(
+            rb"(<sheet\b[^>]*\bname=)(['\"])"
+            + re.escape(old_bytes)
+            + rb"\2"
+        )
+        workbook_bytes = pattern.sub(
+            lambda match: match.group(1) + match.group(2) + new_bytes + match.group(2),
+            workbook_bytes,
+        )
+        # Defined names such as _xlnm._FilterDatabase also contain a sheet
+        # reference.  openpyxl updates these while saving; keep the same
+        # behavior when the package is patched in place.
+        workbook_bytes = workbook_bytes.replace(
+            b"'" + old_bytes + b"'!",
+            b"'" + new_bytes + b"'!",
+        )
+        workbook_bytes = workbook_bytes.replace(
+            old_bytes + b"!",
+            new_bytes + b"!",
+        )
+    return workbook_bytes
+
+
+def _patch_ctb_worksheet_visibility(sheet_bytes: bytes) -> bytes:
+    """Apply the generated-workbook visible-column/no-freeze-pane policy."""
+
+    def patch_column(match: re.Match[bytes]) -> bytes:
+        tag = match.group(0)
+        tag = re.sub(
+            rb"\s+(?:hidden|collapsed)=(['\"])(?:1|true)\1",
+            b"",
+            tag,
+            flags=re.IGNORECASE,
+        )
+        return tag
+
+    sheet_bytes = re.sub(
+        rb"<col\b[^>]*(?:/>|>.*?</col>)",
+        patch_column,
+        sheet_bytes,
+        flags=re.DOTALL,
+    )
+    return re.sub(
+        rb"<pane\b[^>]*/>|<pane\b[^>]*>.*?</pane>",
+        b"",
+        sheet_bytes,
+        flags=re.DOTALL,
+    )
+
+
+def _styles_dxf_count(styles_bytes: bytes) -> int:
+    match = re.search(rb"<dxfs\b[^>]*\bcount=['\"](\d+)['\"]", styles_bytes)
+    return int(match.group(1)) if match else 0
+
+
+def _append_ctb_negative_dxf(styles_bytes: bytes) -> tuple[bytes, int]:
+    """Add the red-negative differential style and return its dxfId."""
+    dxf_id = _styles_dxf_count(styles_bytes)
+    red_dxf = b'<dxf><font><color rgb="FFFF0000"/></font></dxf>'
+    dxfs_match = re.search(
+        rb"<dxfs\b(?P<attrs>[^>]*)>(?P<body>.*?)</dxfs>",
+        styles_bytes,
+        flags=re.DOTALL,
+    )
+    if dxfs_match is not None:
+        attrs = dxfs_match.group("attrs")
+        if re.search(rb"\bcount=['\"]\d+['\"]", attrs):
+            attrs = re.sub(
+                rb"(\bcount=['\"])(\d+)(['\"])",
+                lambda match: match.group(1)
+                + str(dxf_id + 1).encode("ascii")
+                + match.group(3),
+                attrs,
+                count=1,
+            )
+        else:
+            attrs += b' count="' + str(dxf_id + 1).encode("ascii") + b'"'
+        replacement = (
+            b"<dxfs"
+            + attrs
+            + b">"
+            + dxfs_match.group("body")
+            + red_dxf
+            + b"</dxfs>"
+        )
+        return (
+            styles_bytes[: dxfs_match.start()]
+            + replacement
+            + styles_bytes[dxfs_match.end() :],
+            dxf_id,
+        )
+
+    marker = b"</styleSheet>"
+    marker_index = styles_bytes.rfind(marker)
+    if marker_index < 0:
+        raise SystemExit("XLSX styles.xml 找不到 styleSheet 結尾")
+    dxfs = b'<dxfs count="1">' + red_dxf + b"</dxfs>"
+    return (
+        styles_bytes[:marker_index]
+        + dxfs
+        + styles_bytes[marker_index:],
+        0,
+    )
+
+
+def _append_ctb_negative_formatting(
+    sheet_bytes: bytes,
+    balance_rows: Sequence[int],
+    period_columns: Sequence[tuple[int, Period]],
+    dxf_id: int,
+) -> bytes:
+    if not balance_rows:
+        return sheet_bytes
+
+    priority_matches = re.findall(
+        rb"<cfRule\b[^>]*\bpriority=['\"](\d+)['\"]",
+        sheet_bytes,
+    )
+    next_priority = max((int(value) for value in priority_matches), default=0) + 1
+    rules: list[bytes] = []
+    for row_idx in balance_rows:
+        ranges = [_cell_ref(row_idx, AVTC_TEMPLATE_OVER_SHORTAGE_COL)]
+        if period_columns:
+            ranges.append(
+                _row_range_ref(
+                    row_idx,
+                    period_columns[0][0],
+                    period_columns[-1][0],
+                )
+            )
+        for cell_range in ranges:
+            rules.append(
+                (
+                    f'<conditionalFormatting sqref="{cell_range}">'
+                    f'<cfRule type="cellIs" priority="{next_priority}" '
+                    f'operator="lessThan" dxfId="{dxf_id}">'
+                    "<formula>0</formula></cfRule></conditionalFormatting>"
+                ).encode("ascii")
+            )
+            next_priority += 1
+
+    insertion = b"".join(rules)
+    marker = b"<pageMargins"
+    marker_index = sheet_bytes.find(marker)
+    if marker_index < 0:
+        marker = b"</worksheet>"
+        marker_index = sheet_bytes.rfind(marker)
+    if marker_index < 0:
+        raise SystemExit("XLSX CTB 工作表找不到 conditionalFormatting 插入位置")
+    return sheet_bytes[:marker_index] + insertion + sheet_bytes[marker_index:]
+
+
+def _remove_ctb_external_link_relationships(
+    rels_bytes: bytes,
+) -> tuple[bytes, set[str]]:
+    dropped_parts: set[str] = set()
+
+    def replace_relationship(match: re.Match[bytes]) -> bytes:
+        tag = match.group(0)
+        if b"externalLink" not in tag:
+            return tag
+        target_match = re.search(rb"\bTarget=['\"]([^'\"]+)['\"]", tag)
+        if target_match is not None:
+            dropped_parts.add(
+                _workbook_rel_target_part(
+                    target_match.group(1).decode("utf-8", errors="replace")
+                )
+            )
+        return b""
+
+    return _XML_RELATIONSHIP_RE.sub(replace_relationship, rels_bytes), dropped_parts
+
+
+def _remove_ctb_external_link_content_types(
+    content_types_bytes: bytes,
+    dropped_parts: set[str],
+) -> bytes:
+    def replace_override(match: re.Match[bytes]) -> bytes:
+        tag = match.group(0)
+        part_match = re.search(rb"\bPartName=['\"]/([^'\"]+)['\"]", tag)
+        if part_match is None:
+            return tag
+        return b"" if part_match.group(1).decode("utf-8") in dropped_parts else tag
+
+    return _XML_CONTENT_TYPE_OVERRIDE_RE.sub(replace_override, content_types_bytes)
+
+
+def _workbook_sheet_names(workbook_bytes: bytes) -> tuple[str, ...]:
+    root = ET.fromstring(workbook_bytes)
+    return tuple(
+        node.attrib.get("name", "")
+        for node in root.iter()
+        if _xml_local_name(node.tag) == "sheet"
+    )
+
+
+def _save_fixed_ctb_with_patched_eta(
+    source_path: Path,
+    output_path: Path,
+    source_sheet_name: str,
+    updates: Mapping[tuple[int, int], float | None],
+    balance_rows: Sequence[int],
+    period_columns: Sequence[tuple[int, Period]],
+) -> None:
+    """Save fixed AVTC CTB by patching the package instead of loading all sheets."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(
+        f".{output_path.stem}.tmp{output_path.suffix}"
+    )
+    try:
+        if temporary_path.exists():
+            temporary_path.unlink()
+        with zipfile.ZipFile(source_path, "r") as source_zip:
+            source_workbook = source_zip.read("xl/workbook.xml")
+            sheet_names = set(_workbook_sheet_names(source_workbook))
+            sheet_name_map = (
+                {source_sheet_name: CTB_SHEET}
+                if source_sheet_name != CTB_SHEET
+                else {}
+            )
+            ctb_part = _ctb_sheet_part(source_zip, source_sheet_name)
+            patched_workbook = _patch_ctb_sheet_name(
+                source_workbook,
+                sheet_name_map,
+            )
+            patched_workbook = re.sub(
+                rb"<externalReferences\b[^>]*/>|<externalReferences\b[^>]*>.*?</externalReferences>",
+                b"",
+                patched_workbook,
+                flags=re.DOTALL,
+            )
+            patched_workbook = _set_workbook_recalculation(patched_workbook)
+
+            workbook_rels = source_zip.read("xl/_rels/workbook.xml.rels")
+            patched_workbook_rels, dropped_parts = _remove_ctb_external_link_relationships(
+                workbook_rels
+            )
+            for part_name in tuple(dropped_parts):
+                part = Path(part_name)
+                dropped_parts.add(
+                    posixpath.join(
+                        part.parent.as_posix(),
+                        "_rels",
+                        f"{part.name}.rels",
+                    )
+                )
+            patched_content_types = _remove_ctb_external_link_content_types(
+                source_zip.read("[Content_Types].xml"),
+                dropped_parts,
+            )
+            patched_styles, dxf_id = _append_ctb_negative_dxf(
+                source_zip.read("xl/styles.xml")
+            )
+            worksheet_parts = {
+                info.filename
+                for info in source_zip.infolist()
+                if info.filename.startswith("xl/worksheets/")
+                and info.filename.endswith(".xml")
+            }
+
+            with zipfile.ZipFile(temporary_path, "w") as output_zip:
+                for info in source_zip.infolist():
+                    if info.filename in dropped_parts:
+                        continue
+                    if info.filename == "xl/workbook.xml":
+                        data = patched_workbook
+                    elif info.filename == "xl/_rels/workbook.xml.rels":
+                        data = patched_workbook_rels
+                    elif info.filename == "[Content_Types].xml":
+                        data = patched_content_types
+                    elif info.filename == "xl/styles.xml":
+                        data = patched_styles
+                    elif info.filename in worksheet_parts:
+                        data = _patch_ctb_worksheet_formula_references(
+                            source_zip.read(info),
+                            sheet_names,
+                            sheet_name_map,
+                        )
+                        data = _patch_ctb_worksheet_visibility(data)
+                        if info.filename == ctb_part:
+                            data = _patch_ctb_eta_sheet_xml(data, updates)
+                            data = _append_ctb_negative_formatting(
+                                data,
+                                balance_rows,
+                                period_columns,
+                                dxf_id,
+                            )
+                    else:
+                        data = source_zip.read(info)
+                    output_zip.writestr(info, data)
+
+        with zipfile.ZipFile(temporary_path) as archive:
+            broken_member = archive.testzip()
+            if broken_member is not None:
+                raise OSError(f"輸出 XLSX 封裝校驗失敗：{broken_member}")
+        check_wb = load_workbook(
+            temporary_path,
+            read_only=True,
+            data_only=False,
+            keep_links=False,
+        )
+        try:
+            public_sheet_name = sheet_name_map.get(source_sheet_name, source_sheet_name)
+            if public_sheet_name not in check_wb.sheetnames:
+                raise OSError(f"輸出 XLSX 找不到 CTB 工作表：{public_sheet_name}")
+        finally:
+            check_wb.close()
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
 def _save_flexible_ctb_with_patched_eta(
     source_path: Path,
     output_path: Path,
@@ -1918,6 +2321,48 @@ def _template_period_columns(ws) -> list[tuple[int, Period]]:
                     header1="" if ws.cell(1, col).value is None else str(ws.cell(1, col).value),
                     header2="" if ws.cell(2, col).value is None else str(ws.cell(2, col).value),
                     header3="" if ws.cell(3, col).value is None else str(ws.cell(3, col).value),
+                    header4=start.isoformat(),
+                    source_col=col,
+                ),
+            )
+        )
+    return periods
+
+
+def _grid_cell_value(
+    rows: Sequence[Sequence[Any]],
+    row_idx: int,
+    col_idx: int,
+) -> Any:
+    if row_idx < 1 or col_idx < 1 or row_idx > len(rows):
+        return None
+    row = rows[row_idx - 1]
+    if col_idx > len(row):
+        return None
+    return row[col_idx - 1]
+
+
+def _fixed_template_period_columns_from_rows(
+    rows: Sequence[Sequence[Any]],
+    max_column: int,
+) -> list[tuple[int, Period]]:
+    """Build fixed-template periods from one streamed CTB sheet."""
+    periods: list[tuple[int, Period]] = []
+    for col in range(AVTC_TEMPLATE_FIRST_PERIOD_COL, max_column + 1):
+        start = _parse_date(_grid_cell_value(rows, 4, col))
+        if start is None:
+            if periods:
+                break
+            continue
+        periods.append(
+            (
+                col,
+                Period(
+                    label=start.isoformat(),
+                    start=start,
+                    header1=_cell_text(_grid_cell_value(rows, 1, col)),
+                    header2=_cell_text(_grid_cell_value(rows, 2, col)),
+                    header3=_cell_text(_grid_cell_value(rows, 3, col)),
                     header4=start.isoformat(),
                     source_col=col,
                 ),
@@ -2578,9 +3023,21 @@ def _generate_fixed_avtc_ctb_from_template(
         template_path,
         template_path,
     ) as (_bom_path, _open_po_path, _shortage_path, effective_template_path):
-        values_wb = load_workbook(effective_template_path, data_only=True)
+        # The fixed AVTC flow only reads the CTB sheet.  Loading the filtered
+        # workbook in normal mode materializes every support sheet (especially
+        # BOM1's very wide used range) and can consume many GB of RAM.  Stream
+        # the CTB sheet into compact value/formula rows instead; the original
+        # package is patched directly below so all support sheets and styles
+        # remain intact in the output.
+        values_wb = load_workbook(
+            effective_template_path,
+            read_only=True,
+            data_only=True,
+            keep_links=False,
+        )
         formula_wb = load_workbook(
             effective_template_path,
+            read_only=True,
             data_only=False,
             keep_links=False,
         )
@@ -2608,39 +3065,47 @@ def _generate_fixed_avtc_ctb_from_template(
                 )
             values_ws = values_wb[values_name]
             formula_ws = formula_wb[formula_name]
-            period_columns = _template_period_columns(values_ws)
+            values_rows = tuple(values_ws.iter_rows(values_only=True))
+            formula_rows = tuple(formula_ws.iter_rows(values_only=True))
+            template_rows = values_ws.max_row
+            template_columns = values_ws.max_column
+
+            period_columns = _fixed_template_period_columns_from_rows(
+                values_rows,
+                template_columns,
+            )
             if not period_columns:
                 raise SystemExit(f"{template_path.name} 的 CTB 找不到日期期間欄")
             periods = [period for _col, period in period_columns]
-            template_rows = values_ws.max_row
-
-            # Keep the filtered support sheets (BOM1, over shortage, open po)
-            # in the output, but present the schedule sheet under the stable
-            # public name CTB.
-            formula_ws.title = CTB_SHEET
-            _rewrite_sheet_references(formula_wb, formula_name, CTB_SHEET)
-            _remove_external_formula_references(formula_wb)
-            formula_wb.active = formula_wb.index(formula_ws)
 
             demand_rows = eta_rows = other_rows = balance_rows = 0
             template_parts: set[str] = set()
             eta_report_rows: list[EtaReportRow] = []
+            balance_row_numbers: list[int] = []
+            eta_updates: dict[tuple[int, int], float | None] = {}
 
             row_idx = 5
-            while row_idx <= values_ws.max_row:
-                if _ctb_row_type(values_ws, row_idx).casefold() != "demand":
+            while row_idx <= template_rows:
+                if _cell_text(
+                    _grid_cell_value(values_rows, row_idx, AVTC_TEMPLATE_ROW_TYPE_COL)
+                ).casefold() != "demand":
                     row_idx += 1
                     continue
 
                 group_start = row_idx
                 row_idx += 1
                 while (
-                    row_idx <= values_ws.max_row
-                    and _ctb_row_type(values_ws, row_idx).casefold() != "demand"
+                    row_idx <= template_rows
+                    and _cell_text(
+                        _grid_cell_value(values_rows, row_idx, AVTC_TEMPLATE_ROW_TYPE_COL)
+                    ).casefold()
+                    != "demand"
                 ):
                     row_idx += 1
                 group_rows = list(range(group_start, row_idx))
-                part_no = normalize_part_number(values_ws.cell(group_start, 3).value)
+                part_no = normalize_part_number(
+                    _grid_cell_value(values_rows, group_start, 3)
+                )
                 if part_no:
                     template_parts.add(part_no)
 
@@ -2648,29 +3113,43 @@ def _generate_fixed_avtc_ctb_from_template(
                 other_row_indices = [
                     row
                     for row in group_rows
-                    if _ctb_row_type(values_ws, row).casefold() == "other"
+                    if _cell_text(
+                        _grid_cell_value(values_rows, row, AVTC_TEMPLATE_ROW_TYPE_COL)
+                    ).casefold()
+                    == "other"
                 ]
                 balance_row = next(
                     (
                         row
                         for row in group_rows
-                        if _is_balance_row_type(_ctb_row_type(values_ws, row))
+                        if _is_balance_row_type(
+                            _cell_text(
+                                _grid_cell_value(
+                                    values_rows,
+                                    row,
+                                    AVTC_TEMPLATE_ROW_TYPE_COL,
+                                )
+                            )
+                        )
                     ),
                     None,
                 )
                 eta_row_indices = [
                     row
                     for row in group_rows
-                    if _ctb_row_type(values_ws, row).casefold() == "eta"
+                    if _cell_text(
+                        _grid_cell_value(values_rows, row, AVTC_TEMPLATE_ROW_TYPE_COL)
+                    ).casefold()
+                    == "eta"
                 ]
 
                 demand_values = [
-                    numeric(values_ws.cell(demand_row, col).value)
+                    numeric(_grid_cell_value(values_rows, demand_row, col))
                     for col, _period in period_columns
                 ]
                 other_values = [
                     sum(
-                        numeric(values_ws.cell(row, col).value)
+                        numeric(_grid_cell_value(values_rows, row, col))
                         for row in other_row_indices
                     )
                     for col, _period in period_columns
@@ -2678,8 +3157,14 @@ def _generate_fixed_avtc_ctb_from_template(
                 eta_specs = [
                     (
                         row,
-                        _cell_text(values_ws.cell(row, 4).value),
-                        _cell_text(values_ws.cell(row, AVTC_TEMPLATE_TYPE_COL).value),
+                        _cell_text(_grid_cell_value(values_rows, row, 4)),
+                        _cell_text(
+                            _grid_cell_value(
+                                values_rows,
+                                row,
+                                AVTC_TEMPLATE_TYPE_COL,
+                            )
+                        ),
                     )
                     for row in eta_row_indices
                 ]
@@ -2687,10 +3172,18 @@ def _generate_fixed_avtc_ctb_from_template(
                 over_shortage = 0.0
                 if balance_row is not None:
                     initial_sum_cols = _formula_sum_col_range(
-                        formula_ws.cell(balance_row, period_columns[0][0]).value
+                        _grid_cell_value(
+                            formula_rows,
+                            balance_row,
+                            period_columns[0][0],
+                        )
                     )
                     over_shortage = numeric(
-                        values_ws.cell(balance_row, AVTC_TEMPLATE_OVER_SHORTAGE_COL).value
+                        _grid_cell_value(
+                            values_rows,
+                            balance_row,
+                            AVTC_TEMPLATE_OVER_SHORTAGE_COL,
+                        )
                     )
 
                 schedules = avtc_eta_schedule_for_template_rows(
@@ -2704,30 +3197,35 @@ def _generate_fixed_avtc_ctb_from_template(
                 )
 
                 for row in eta_row_indices:
-                    # Clear the user's previous ETA values while retaining
-                    # formulas, styles, headers and all other template data.
                     for col, _period in period_columns:
-                        formula_ws.cell(row, col).value = None
+                        eta_updates[(row, col)] = None
                     schedule = schedules.get(row, [0.0] * len(periods))
                     for idx, (col, _period) in enumerate(period_columns):
                         value = schedule[idx] if idx < len(schedule) else 0.0
                         if value:
-                            write_number_cell(
-                                formula_ws.cell(row, col),
-                                clean_number(value),
-                            )
+                            eta_updates[(row, col)] = clean_number(value)
 
-                    key = _cell_text(values_ws.cell(row, 4).value)
+                    key = _cell_text(_grid_cell_value(values_rows, row, 4))
                     po_remain = numeric(
-                        values_ws.cell(row, AVTC_TEMPLATE_PO_REMAIN_COL).value
+                        _grid_cell_value(
+                            values_rows,
+                            row,
+                            AVTC_TEMPLATE_PO_REMAIN_COL,
+                        )
                     )
                     if key or po_remain or any(schedule):
                         eta_report_rows.append(
                             EtaReportRow(
-                                model=_cell_text(values_ws.cell(row, 2).value),
-                                part_no=_cell_text(values_ws.cell(row, 3).value),
+                                model=_cell_text(_grid_cell_value(values_rows, row, 2)),
+                                part_no=_cell_text(_grid_cell_value(values_rows, row, 3)),
                                 po_remain=po_remain,
-                                vendor=_cell_text(values_ws.cell(row, AVTC_TEMPLATE_VENDOR_COL).value),
+                                vendor=_cell_text(
+                                    _grid_cell_value(
+                                        values_rows,
+                                        row,
+                                        AVTC_TEMPLATE_VENDOR_COL,
+                                    )
+                                ),
                                 eta=schedule,
                             )
                         )
@@ -2735,39 +3233,35 @@ def _generate_fixed_avtc_ctb_from_template(
                 demand_rows += 1
                 eta_rows += len(eta_row_indices)
                 other_rows += len(other_row_indices)
-                balance_rows += 1 if balance_row is not None else 0
-
-            _apply_ctb_negative_formatting(
-                formula_ws,
-                [
-                    row
-                    for row in range(5, formula_ws.max_row + 1)
-                    if _is_balance_row_type(_ctb_row_type(formula_ws, row))
-                ],
-                period_columns,
-                over_shortage_col=AVTC_TEMPLATE_OVER_SHORTAGE_COL,
-            )
-            _enable_formula_recalculation(formula_wb)
-            unhide_workbook_columns(formula_wb)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            _save_ctb_workbook_checked(formula_wb, output_path)
-
-            eta_info: dict[str, int | Path | None] = {
-                "output": None,
-                "rows": 0,
-                "periods": 0,
-            }
-            if eta_output_path is not None:
-                if eta_progress_callback is not None:
-                    eta_progress_callback()
-                eta_info = write_eta_report(
-                    eta_output_path,
-                    periods,
-                    eta_report_rows,
-                )
+                if balance_row is not None:
+                    balance_rows += 1
+                    balance_row_numbers.append(balance_row)
         finally:
             values_wb.close()
             formula_wb.close()
+
+        _save_fixed_ctb_with_patched_eta(
+            effective_template_path,
+            output_path,
+            formula_name,
+            eta_updates,
+            balance_row_numbers,
+            period_columns,
+        )
+
+        eta_info: dict[str, int | Path | None] = {
+            "output": None,
+            "rows": 0,
+            "periods": 0,
+        }
+        if eta_output_path is not None:
+            if eta_progress_callback is not None:
+                eta_progress_callback()
+            eta_info = write_eta_report(
+                eta_output_path,
+                periods,
+                eta_report_rows,
+            )
 
     return {
         "mode": "template-only",
