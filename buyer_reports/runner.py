@@ -64,12 +64,11 @@ from .dps import (
 from .dps_pp import DPS_PP_OUTPUT_NAME, generate_dps_pp
 from .eta import ETA_OUTPUT_NAME
 from .pp import PP_COMPARE_SHEETS, PP_TIDY_SHEET, generate_pp
-from .raken_adapter import (
-    find_raken_reference_workbook,
-    find_raken_shortage_workbook,
-    generate_raken_ctb,
+from .raken_ctb import (
+    find_raken_ctb_workbook,
+    generate_raken_ctb as generate_direct_raken_ctb,
     has_raken_ctb_input_candidates,
-    read_raken_open_po,
+    read_raken_ctb_vendor_codes,
 )
 from .report_logging import (
     log_dropped_zero_dps_rows,
@@ -166,7 +165,9 @@ def should_prompt_raken_dps_pp_weeks(args) -> bool:
         return False
     if getattr(args, "customer_scope", "all") == "avtc":
         return False
-    return has_excel_files(args.input_dir / "RAKEN")
+    if getattr(args, "raken_mode", "dps-pp") == "ctb":
+        return False
+    return has_excel_files(args.input_dir / "RAKEN" / "DPS_PP")
 
 
 def _center_tk_window(root) -> None:
@@ -302,7 +303,7 @@ def select_customer_scope() -> str | None:
     ).grid(row=0, column=0, columnspan=3, sticky="w")
     ttk.Label(
         frame,
-        text="選擇 RAKEN 或全部執行時，接著會設定 RAKEN DPS+PP 週次。",
+        text="選擇 RAKEN 後會選報表類型；只有 DPS_PP 流程會設定保留週次。",
     ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 14))
 
     def choose(value: str) -> None:
@@ -403,6 +404,65 @@ def select_avtc_mode_cli() -> str:
     return "dps-pp"
 
 
+def select_raken_mode_dialog() -> str | None:
+    """Show the RAKEN DPS_PP / CTB selector in the Windows launcher."""
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:  # pragma: no cover - depends on Windows runtime
+        warn(f"無法開啟 RAKEN 報表類型視窗，改用 DPS+PP。原因：{exc}")
+        return "dps-pp"
+    selected = {"value": None}
+    try:
+        root = tk.Tk()
+    except Exception as exc:  # pragma: no cover - depends on Windows runtime
+        warn(f"無法建立 RAKEN 報表類型視窗，改用 DPS+PP。原因：{exc}")
+        return "dps-pp"
+    root.title("Buyer Reports RAKEN 報表類型")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    frame = ttk.Frame(root, padding=20)
+    frame.grid(row=0, column=0, sticky="nsew")
+    ttk.Label(frame, text="請選擇 RAKEN 本次要產出的報表", font=("Microsoft JhengHei UI", 11, "bold")).grid(
+        row=0, column=0, columnspan=2, sticky="w"
+    )
+    ttk.Label(frame, text="DPS_PP 與 CTB 是兩條獨立流程，請依輸入檔選擇。 ").grid(
+        row=1, column=0, columnspan=2, sticky="w", pady=(6, 14)
+    )
+
+    def choose(value: str) -> None:
+        selected["value"] = value
+        root.destroy()
+
+    for col, (label, value) in enumerate((("DPS_PP 報表", "dps-pp"), ("CTB / ETA 報表", "ctb"))):
+        ttk.Button(frame, text=label, command=lambda choice=value: choose(choice), width=18).grid(
+            row=2, column=col, padx=4, ipadx=6, ipady=6
+        )
+    ttk.Label(frame, text="關閉視窗會取消本次執行。 ").grid(
+        row=3, column=0, columnspan=2, sticky="w", pady=(14, 0)
+    )
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.bind("<Escape>", lambda _event: root.destroy())
+    _center_tk_window(root)
+    root.mainloop()
+    return selected["value"]
+
+
+def select_raken_mode_cli() -> str:
+    print("\n請選擇 RAKEN 報表類型：", flush=True)
+    print("  1. DPS_PP：產出 DPS、PP、DPS_PP", flush=True)
+    print("  2. CTB / ETA：直接使用 RAKEN CTB 原檔排程", flush=True)
+    try:
+        answer = input("請輸入 1 或 2（預設 1）：").strip().casefold()
+    except EOFError:
+        answer = ""
+    if answer in {"2", "ctb"}:
+        return "ctb"
+    if answer not in {"", "1", "dps-pp", "dpspp"}:
+        warn("無法辨識 RAKEN 報表類型，已使用預設的 DPS_PP。")
+    return "dps-pp"
+
+
 def should_prompt_customer_scope(args) -> bool:
     return (
         is_frozen_app()
@@ -435,13 +495,23 @@ def should_prompt_avtc_mode(args) -> bool:
     )
 
 
+def should_prompt_raken_mode(args) -> bool:
+    if getattr(args, "raken_mode", None) is not None or args.quiet:
+        return False
+    if args.dps is not None or args.pp is not None:
+        return False
+    scope = getattr(args, "customer_scope", "all")
+    if scope.casefold() == "avtc":
+        return False
+    raken_dir = args.input_dir / "RAKEN"
+    return has_excel_files(raken_dir / "DPS_PP") or has_excel_files(raken_dir / "CTB")
+
+
 def _ctb_task_enabled_for_context(args, context: RunContext) -> bool:
     if context.name.casefold() == "raken":
         return (
-            not args.skip_ctb
-            and not args.skip_dps
-            and not args.skip_pp
-            and not args.skip_dps_pp
+            getattr(args, "raken_mode", "dps-pp") == "ctb"
+            and not args.skip_ctb
             and has_raken_ctb_input_candidates(context.input_dir)
         )
     if context.name.casefold() == "avtc":
@@ -460,52 +530,29 @@ def _ctb_task_enabled_for_context(args, context: RunContext) -> bool:
 
 
 def _collect_ctb_supplier_sites(args, contexts: Sequence[RunContext]) -> tuple[tuple[str, str], ...]:
-    detected: dict[str, str] = {}
-    suppliers_by_site: dict[str, list[str]] = {}
     for context in contexts:
-        if context.name.casefold() == "avtc":
+        if context.name.casefold() != "raken":
             continue
         if not _ctb_task_enabled_for_context(args, context):
             continue
         title = f"{context.label} CTB"
         try:
-            if context.name.casefold() == "raken":
-                reference_path = find_raken_reference_workbook(context.input_dir)
-                records = read_raken_open_po(reference_path)
-            else:
-                open_po_path = find_workbook_with_sheet(
-                    context.input_dir,
-                    "open po",
-                    f"{title} open po",
-                )
-                records = read_open_po(open_po_path)
+            return read_raken_ctb_vendor_codes(find_raken_ctb_workbook(context.input_dir))
         except (SystemExit, Exception) as exc:  # noqa: BLE001 - CTB 本身會再回報來源錯誤
-            warn(f"{title} 無法讀取 Supplier site，將使用既有設定。原因：{_error_message(exc)}")
-            continue
-        for record in records:
-            display = str(record.supplier_site or "").strip()
-            key = display.casefold()
-            if key:
-                detected.setdefault(key, display)
-                supplier = str(record.supplier or "").strip()
-                suppliers = suppliers_by_site.setdefault(key, [])
-                if supplier and supplier not in suppliers:
-                    suppliers.append(supplier)
-    return tuple(
-        (display, " / ".join(suppliers_by_site.get(key, ())))
-        for key, display in detected.items()
-    )
+            warn(f"{title} 無法讀取 Vendor Code，將使用既有設定。原因：{_error_message(exc)}")
+    return ()
 
 
 def _show_ctb_new_supplier_site_warning(
     new_sites: Sequence[str],
     customer_label: str = "",
+    key_label: str = "Supplier site",
 ) -> None:
     if not new_sites:
         return
     prefix = f"{customer_label} " if customer_label else ""
     message = (
-        f"{prefix}本次偵測到新的 Supplier site：\n"
+        f"{prefix}本次偵測到新的 {key_label}：\n"
         "\n"
         + "\n".join(f"- {site}" for site in new_sites)
     )
@@ -525,7 +572,7 @@ def _show_ctb_new_supplier_site_warning(
         finally:
             root.destroy()
     except Exception as exc:  # pragma: no cover - depends on local desktop/display
-        warn(f"無法開啟新的 Supplier site 警告視窗，已改在終端機顯示。原因：{exc}")
+        warn(f"無法開啟新的 {key_label} 警告視窗，已改在終端機顯示。原因：{exc}")
         warn(message.replace("\n", "；"))
 
 
@@ -552,10 +599,21 @@ def _supplier_site_matches_query(site: str, query: str) -> bool:
     return _matches_query(site, query)
 
 
+def _ctb_eta_column_label(customer_label: str, key_label: str) -> str:
+    if customer_label.casefold() == "raken" and key_label.casefold() == "vendor code":
+        return "Vender code"
+    return key_label
+
+
 def _show_ctb_eta_settings_dialog(
     settings: dict,
     customer_label: str = "",
-) -> dict | None:
+    key_label: str = "Supplier site",
+    *,
+    parent=None,
+    on_cancel=None,
+    on_confirm=None,
+) -> dict | None | bool:
     try:
         import tkinter as tk
         from tkinter import font as tkfont
@@ -564,8 +622,9 @@ def _show_ctb_eta_settings_dialog(
         warn(f"無法開啟 CTB ETA 設定視窗，將沿用目前設定。原因：{exc}")
         return settings
 
+    embedded = parent is not None
     try:
-        root = tk.Tk()
+        root = parent.winfo_toplevel() if embedded else tk.Tk()
     except Exception as exc:  # pragma: no cover - depends on Windows runtime
         warn(f"無法建立 CTB ETA 設定視窗，將沿用目前設定。原因：{exc}")
         return settings
@@ -633,27 +692,78 @@ def _show_ctb_eta_settings_dialog(
     }
 
     title_prefix = f"{customer_label} " if customer_label else ""
-    root.title(f"{title_prefix}CTB ETA Supplier site 設定")
-    root.geometry("1160x700")
-    root.minsize(980, 560)
-    root.attributes("-topmost", True)
+    column_label = _ctb_eta_column_label(customer_label, key_label)
+    if not embedded:
+        root.title(f"{title_prefix}CTB ETA {key_label} 設定")
+        root.geometry("1160x700")
+        root.minsize(980, 560)
+        root.attributes("-topmost", True)
 
-    main_frame = ttk.Frame(root, padding=16)
+    style = ttk.Style(root)
+    if embedded:
+        style.configure("TFrame", background="#f7e5cf")
+        style.configure("TLabel", background="#f7e5cf", foreground="#0b2c4a")
+        style.configure("TButton", background="#fff8ed", foreground="#123d63")
+        style.map("TButton", background=[("active", "#b47a24")])
+        style.configure(
+            "EtaCompact.TLabel",
+            background="#f7e5cf",
+            foreground="#0b2c4a",
+            font=("Microsoft JhengHei UI", 9),
+        )
+        style.configure(
+            "EtaCompact.TEntry",
+            font=("Microsoft JhengHei UI", 9),
+            padding=(2, 1),
+        )
+        style.configure(
+            "EtaCompact.TButton",
+            font=("Microsoft JhengHei UI", 9),
+            padding=(5, 1),
+        )
+        style.configure(
+            "EtaCompact.Treeview",
+            rowheight=22,
+            borderwidth=1,
+            relief="solid",
+            font=("Microsoft JhengHei UI", 9),
+        )
+        style.map(
+            "EtaCompact.Treeview",
+            background=[("selected", "#cfe8ff")],
+            foreground=[("selected", "#000000")],
+        )
+
+    container = parent if embedded else root
+    main_frame = ttk.Frame(container, padding=(8 if embedded else 16))
     main_frame.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
+    if not embedded:
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
     main_frame.columnconfigure(0, weight=1)
-    main_frame.rowconfigure(5, weight=1)
+    row_offset = -2 if embedded else 0
+    search_row = 2 + row_offset
+    default_row = 3 + row_offset
+    selected_row = default_row if embedded else 4 + row_offset
+    table_row = (4 if embedded else 5) + row_offset
+    footer_row = table_row + 1
+    button_row = table_row + 2
+    label_style = "EtaCompact.TLabel" if embedded else "TLabel"
+    entry_style = "EtaCompact.TEntry" if embedded else "TEntry"
+    button_style = "EtaCompact.TButton" if embedded else "TButton"
+    tree_style = "EtaCompact.Treeview" if embedded else "Eta.Treeview"
+    main_frame.rowconfigure(table_row, weight=1)
 
-    ttk.Label(
-        main_frame,
-        text=f"{title_prefix}CTB ETA Supplier site 設定",
-        font=("Microsoft JhengHei UI", 12, "bold"),
-    ).grid(row=0, column=0, columnspan=3, sticky="w")
-    ttk.Label(
-        main_frame,
-        text="可修改已確認 Supplier site，也可設定本次新偵測 Supplier site；提前天數以日曆日計算。",
-    ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 12))
+    if not embedded:
+        ttk.Label(
+            main_frame,
+            text=f"{title_prefix}CTB ETA {key_label} 設定",
+            font=("Microsoft JhengHei UI", 12, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(
+            main_frame,
+            text=f"可修改已確認 {key_label}，也可設定本次新偵測 {key_label}；提前天數以日曆日計算。",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 12))
 
     default_days_var = tk.StringVar(value=str(settings["default_lead_days"]))
     selected_days_var = tk.StringVar()
@@ -662,50 +772,108 @@ def _show_ctb_eta_settings_dialog(
     note_search_var = tk.StringVar()
 
     search_frame = ttk.Frame(main_frame)
-    search_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-    ttk.Label(search_frame, text="搜尋 Supplier site：").grid(row=0, column=0, sticky="w")
-    site_search_entry = ttk.Entry(search_frame, textvariable=site_search_var, width=22)
-    site_search_entry.grid(row=0, column=1, padx=(6, 10), sticky="w")
-    ttk.Label(search_frame, text="搜尋 Supplier：").grid(row=0, column=2, sticky="w")
-    supplier_search_entry = ttk.Entry(search_frame, textvariable=supplier_search_var, width=22)
-    supplier_search_entry.grid(row=0, column=3, padx=(6, 10), sticky="w")
-    ttk.Label(search_frame, text="搜尋備註：").grid(row=0, column=4, sticky="w")
-    note_search_entry = ttk.Entry(search_frame, textvariable=note_search_var, width=22)
-    note_search_entry.grid(row=0, column=5, padx=(6, 10), sticky="w")
+    search_frame.grid(
+        row=search_row,
+        column=0,
+        columnspan=3,
+        sticky="ew",
+        pady=(0, 4 if embedded else 8),
+    )
+    search_label_pad = (0, 0)
+    search_entry_pad = (4, 7) if embedded else (6, 10)
+    ttk.Label(search_frame, text=f"搜尋 {key_label}：", style=label_style).grid(
+        row=0, column=0, sticky="w", padx=search_label_pad
+    )
+    site_search_entry = ttk.Entry(
+        search_frame,
+        textvariable=site_search_var,
+        width=18 if embedded else 22,
+        style=entry_style,
+    )
+    site_search_entry.grid(row=0, column=1, padx=search_entry_pad, sticky="w")
+    ttk.Label(search_frame, text="搜尋 Supplier：", style=label_style).grid(row=0, column=2, sticky="w")
+    supplier_search_entry = ttk.Entry(
+        search_frame,
+        textvariable=supplier_search_var,
+        width=18 if embedded else 22,
+        style=entry_style,
+    )
+    supplier_search_entry.grid(row=0, column=3, padx=search_entry_pad, sticky="w")
+    ttk.Label(search_frame, text="搜尋備註：", style=label_style).grid(row=0, column=4, sticky="w")
+    note_search_entry = ttk.Entry(
+        search_frame,
+        textvariable=note_search_var,
+        width=18 if embedded else 22,
+        style=entry_style,
+    )
+    note_search_entry.grid(row=0, column=5, padx=search_entry_pad, sticky="w")
 
-    default_frame = ttk.Frame(main_frame)
-    default_frame.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, 8))
-    ttk.Label(default_frame, text="預設提前天數（日）：").grid(row=0, column=0, sticky="w")
-    default_entry = ttk.Entry(default_frame, textvariable=default_days_var, width=10)
-    default_entry.grid(row=0, column=1, padx=(6, 10), sticky="w")
+    if embedded:
+        controls_frame = ttk.Frame(main_frame)
+        controls_frame.grid(
+            row=default_row,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(0, 4),
+        )
+        default_frame = ttk.Frame(controls_frame)
+        default_frame.grid(row=0, column=0, sticky="w")
+        selected_frame = ttk.Frame(controls_frame)
+        selected_frame.grid(row=0, column=1, sticky="w", padx=(12, 0))
+    else:
+        default_frame = ttk.Frame(main_frame)
+        default_frame.grid(
+            row=default_row,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(0, 8),
+        )
+        selected_frame = ttk.Frame(main_frame)
+        selected_frame.grid(
+            row=selected_row,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            pady=(0, 8),
+        )
 
-    selected_frame = ttk.Frame(main_frame)
-    selected_frame.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+    ttk.Label(default_frame, text="預設提前天數（日）：", style=label_style).grid(row=0, column=0, sticky="w")
+    default_entry = ttk.Entry(default_frame, textvariable=default_days_var, width=10, style=entry_style)
+    default_entry.grid(row=0, column=1, padx=(4, 6) if embedded else (6, 10), sticky="w")
+
     ttk.Label(
         selected_frame,
-        text="將選取的 Supplier site 設定提前天數：",
+        text=f"將選取的 {key_label} 設定提前天數：",
+        style=label_style,
     ).grid(row=0, column=0, sticky="w")
-    selected_days_entry = ttk.Entry(selected_frame, textvariable=selected_days_var, width=10)
-    selected_days_entry.grid(row=0, column=1, padx=(6, 10), sticky="w")
+    selected_days_entry = ttk.Entry(
+        selected_frame,
+        textvariable=selected_days_var,
+        width=8 if embedded else 10,
+        style=entry_style,
+    )
+    selected_days_entry.grid(row=0, column=1, padx=(4, 6) if embedded else (6, 10), sticky="w")
 
     table_frame = ttk.Frame(main_frame)
-    table_frame.grid(row=5, column=0, columnspan=3, sticky="nsew")
+    table_frame.grid(row=table_row, column=0, columnspan=3, sticky="nsew")
     table_frame.columnconfigure(0, weight=1)
     table_frame.columnconfigure(1, minsize=190)
     table_frame.rowconfigure(1, weight=1)
 
-    style = ttk.Style(root)
-    style.configure("Eta.Treeview", rowheight=23, borderwidth=1, relief="solid")
+    if not embedded:
+        style.configure("Eta.Treeview", rowheight=23, borderwidth=1, relief="solid")
     style.map(
-        "Eta.Treeview",
+        tree_style,
         background=[("selected", "#cfe8ff")],
         foreground=[("selected", "#000000")],
     )
 
-    supplier_width = 390
-    site_width = 225
-    note_width = 135
-    days_width = 120
+    supplier_width = 290 if embedded else 390
+    site_width = 190 if embedded else 225
+    note_width = 115 if embedded else 135
+    days_width = 105 if embedded else 120
     separator_width = 12
     site_collapsed_width = 105
 
@@ -714,11 +882,11 @@ def _show_ctb_eta_settings_dialog(
         columns=("supplier", "sep1", "site", "sep2", "note", "sep3", "days"),
         show="",
         selectmode="extended",
-        style="Eta.Treeview",
+        style=tree_style,
     )
     tree.heading("supplier", text="Supplier")
     tree.heading("sep1", text="")
-    tree.heading("site", text="Supplier site")
+    tree.heading("site", text=column_label)
     tree.heading("sep2", text="")
     tree.heading("note", text="備註")
     tree.heading("sep3", text="")
@@ -737,10 +905,10 @@ def _show_ctb_eta_settings_dialog(
         columns=("status",),
         show="",
         selectmode="none",
-        style="Eta.Treeview",
+        style=tree_style,
     )
     status_tree.heading("status", text="狀態")
-    status_tree.column("status", width=190, anchor="w", stretch=False)
+    status_tree.column("status", width=150 if embedded else 190, anchor="w", stretch=False)
     status_tree.grid(row=1, column=1, sticky="nsew")
 
     def scroll_trees(*args) -> None:
@@ -759,11 +927,18 @@ def _show_ctb_eta_settings_dialog(
 
     ttk.Label(
         main_frame,
-        text="新 Supplier site 會在下一次執行時移至已確認設定區。",
-    ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 12))
+        text=f"新 {key_label} 會在下一次執行時移至已確認設定區。",
+        style=label_style,
+    ).grid(
+        row=footer_row,
+        column=0,
+        columnspan=3,
+        sticky="w",
+        pady=(3, 4) if embedded else (10, 12),
+    )
 
     button_frame = ttk.Frame(main_frame)
-    button_frame.grid(row=7, column=0, columnspan=3, sticky="e")
+    button_frame.grid(row=button_row, column=0, columnspan=3, sticky="e")
 
     row_iids: dict[str, str] = {}
 
@@ -785,7 +960,7 @@ def _show_ctb_eta_settings_dialog(
     def status_for(key: str) -> str:
         entry = entries[key]
         if key in edited_keys:
-            return "已填寫（新 Supplier site）" if entry["section"] == "new" else "已設定"
+            return f"已填寫（新 {key_label}）" if entry["section"] == "new" else "已設定"
         if entry["section"] == "new":
             return "新偵測"
         if key not in detected_keys:
@@ -1075,7 +1250,7 @@ def _show_ctb_eta_settings_dialog(
         "supplier_width": supplier_width,
         "site_width": site_width,
     }
-    site_header_title_var = tk.StringVar(value="Supplier site")
+    site_header_title_var = tk.StringVar(value=column_label)
     site_toggle_var = tk.StringVar(value="隱藏")
     site_header_widgets = {}
 
@@ -1134,7 +1309,7 @@ def _show_ctb_eta_settings_dialog(
             )
             header_main.columnconfigure(0, minsize=restored_supplier_width, weight=1)
             header_main.columnconfigure(2, minsize=restored_site_width, weight=1)
-            site_header_title_var.set("Supplier site")
+            site_header_title_var.set(column_label)
             site_toggle_var.set("隱藏")
             site_column_state["hidden"] = False
             set_site_header_collapsed(False)
@@ -1209,6 +1384,7 @@ def _show_ctb_eta_settings_dialog(
             text="↑",
             width=2,
             command=lambda: sort_entries(column, False),
+            style=button_style,
         )
         up_button.grid(row=0, column=button_col, padx=(0, 1), pady=1)
         down_button = ttk.Button(
@@ -1216,6 +1392,7 @@ def _show_ctb_eta_settings_dialog(
             text="↓",
             width=2,
             command=lambda: sort_entries(column, True),
+            style=button_style,
         )
         down_button.grid(row=0, column=button_col + 1, padx=(0, 2), pady=1)
         if widget_store is not None:
@@ -1328,7 +1505,7 @@ def _show_ctb_eta_settings_dialog(
             return "break"
 
         if field == "days":
-            days = parse_days(editor.get(), "Supplier site 提前天數")
+            days = parse_days(editor.get(), f"{key_label} 提前天數")
             if days is None:
                 editor.focus_set()
                 return "break"
@@ -1397,17 +1574,17 @@ def _show_ctb_eta_settings_dialog(
         keys = selected_keys()
         if not keys:
             messagebox.showwarning(
-                "未選取 Supplier site",
-                "請先選取至少一個 Supplier site。",
+                f"未選取 {key_label}",
+                f"請先選取至少一個 {key_label}。",
                 parent=root,
             )
             return
-        days = parse_days(selected_days_var.get(), "選取 Supplier site 提前天數")
+        days = parse_days(selected_days_var.get(), f"選取 {key_label} 提前天數")
         if days is None:
             return
         if not messagebox.askyesno(
             "確認修改",
-            f"確定將選取的 {len(keys)} 個 Supplier site 設定為 {days} 天嗎？",
+            f"確定將選取的 {len(keys)} 個 {key_label} 設定為 {days} 天嗎？",
             parent=root,
         ):
             return
@@ -1422,7 +1599,7 @@ def _show_ctb_eta_settings_dialog(
             return
         if not messagebox.askyesno(
             "確認套用預設值",
-            f"確定要將全部 {len(entries)} 個 Supplier site 的提前天數設為 "
+            f"確定要將全部 {len(entries)} 個 {key_label} 的提前天數設為 "
             f"{default_days} 天嗎？",
             parent=root,
         ):
@@ -1435,8 +1612,15 @@ def _show_ctb_eta_settings_dialog(
     def on_escape(_event=None) -> str:
         if active_editor["widget"] is not None:
             return cancel_inline_editor()
-        root.destroy()
+        cancel_settings()
         return "break"
+
+    def cancel_settings() -> None:
+        hide_supplier_hover()
+        if on_cancel is not None:
+            on_cancel()
+        elif not embedded:
+            root.destroy()
 
     def confirm() -> None:
         default_days = parse_days(default_days_var.get(), "預設提前天數")
@@ -1473,7 +1657,10 @@ def _show_ctb_eta_settings_dialog(
             messagebox.showerror("設定檔錯誤", f"無法儲存 CTB ETA 設定：{exc}", parent=root)
             return
         result["value"] = saved
-        root.destroy()
+        if on_confirm is not None:
+            on_confirm(saved)
+        elif not embedded:
+            root.destroy()
 
     for search_var in (site_search_var, supplier_search_var, note_search_var):
         search_var.trace_add("write", lambda *_args: refresh_tree())
@@ -1513,7 +1700,7 @@ def _show_ctb_eta_settings_dialog(
     make_separator_header(header_main).grid(row=0, column=1, sticky="nsew")
     make_sort_header(
         header_main,
-        "Supplier site",
+        column_label,
         "site",
         title_var=site_header_title_var,
         toggle_text_var=site_toggle_var,
@@ -1542,28 +1729,47 @@ def _show_ctb_eta_settings_dialog(
         sticky="nsew",
     )
 
-    ttk.Button(search_frame, text="清除", command=clear_search).grid(row=0, column=6)
+    ttk.Button(
+        search_frame,
+        text="清除",
+        command=clear_search,
+        style=button_style,
+    ).grid(row=0, column=6)
     ttk.Button(
         default_frame,
         text="全部套用預設值",
         command=apply_default_to_all,
+        style=button_style,
     ).grid(row=0, column=2, padx=(0, 10))
     ttk.Button(
         selected_frame,
         text="套用選取項目",
         command=apply_selected,
+        style=button_style,
     ).grid(row=0, column=2, padx=(0, 10))
-    ttk.Button(button_frame, text="取消執行", command=root.destroy).grid(row=0, column=0, padx=(0, 8))
-    ttk.Button(button_frame, text="確定並開始執行", command=confirm).grid(row=0, column=1)
+    ttk.Button(
+        button_frame,
+        text="取消執行",
+        command=cancel_settings,
+        style=button_style,
+    ).grid(row=0, column=0, padx=(0, 8))
+    ttk.Button(
+        button_frame,
+        text="確定並開始執行",
+        command=confirm,
+        style=button_style,
+    ).grid(row=0, column=1)
     selected_days_entry.bind("<Return>", lambda _event: apply_selected())
 
     refresh_tree()
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
-    root.bind("<Escape>", on_escape)
-    root.grab_set()
-    _center_tk_window(root)
-    root.mainloop()
-    return result["value"]
+    if not embedded:
+        root.protocol("WM_DELETE_WINDOW", cancel_settings)
+        root.bind("<Escape>", on_escape)
+        root.grab_set()
+        _center_tk_window(root)
+        root.mainloop()
+        return result["value"]
+    return True
 
 
 def _edit_ctb_eta_config(path: Path) -> None:
@@ -1641,6 +1847,7 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
     show_dialogs = should_prompt_customer_scope(args)
     project = project_root()
     for context in ctb_contexts:
+        key_label = "Vendor Code" if context.name.casefold() == "raken" and getattr(args, "raken_mode", "dps-pp") == "ctb" else "Supplier site"
         detected_sites = _collect_ctb_supplier_sites(args, [context])
         config_name = ctb_eta_config_file_name(context.name)
         fallback_names = (
@@ -1658,7 +1865,7 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
         log(f"{context.label} CTB ETA 設定檔：{settings['path']}")
         log(
             f"{context.label} CTB ETA 天數    ：預設 {settings['default_lead_days']} 天，"
-            f"Supplier site 覆寫 {len(settings['lead_days_by_supplier_site'])} 項"
+            f"{key_label} 覆寫 {len(settings['lead_days_by_supplier_site'])} 項"
         )
         if settings["promoted_supplier_sites"]:
             log(
@@ -1667,14 +1874,14 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
             )
         if settings["new_supplier_sites"]:
             log()
-            log(f"{context.label} CTB ETA 新 Supplier site（目前先使用預設天數）：")
+            log(f"{context.label} CTB ETA 新 {key_label}（目前先使用預設天數）：")
             for site in settings["new_supplier_sites"]:
                 log(f"  - {site}")
             log()
 
         if show_dialogs:
-            _show_ctb_new_supplier_site_warning(settings["new_supplier_sites"], context.label)
-            edited_settings = _show_ctb_eta_settings_dialog(settings, context.label)
+            _show_ctb_new_supplier_site_warning(settings["new_supplier_sites"], context.label, key_label)
+            edited_settings = _show_ctb_eta_settings_dialog(settings, context.label, key_label)
             if edited_settings is None:
                 args.startup_cancelled = True
                 log("使用者取消 CTB ETA 設定，本次執行已取消。")
@@ -1695,7 +1902,7 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
         settings = _ctb_eta_settings_for_context(args, context)
         try:
             answer = input(
-                f"是否要開啟 {context.label} CTB ETA Supplier site 設定檔調整天數？(Y/N)："
+                f"是否要開啟 {context.label} CTB ETA {key_label} 設定檔調整天數？(Y/N)："
             )
         except EOFError:
             answer = "N"
@@ -1703,10 +1910,44 @@ def prepare_ctb_eta_settings(args, contexts: Sequence[RunContext]) -> None:
             log(f"{context.label} CTB ETA 設定檔未開啟，沿用目前設定。")
             continue
 
-        _show_ctb_new_supplier_site_warning(settings["new_supplier_sites"], context.label)
+        _show_ctb_new_supplier_site_warning(settings["new_supplier_sites"], context.label, key_label)
         _edit_ctb_eta_config(settings["path"])
         _store_ctb_eta_settings(args, context, load_ctb_eta_config(settings["path"]))
         log(f"{context.label} CTB ETA 設定檔已重新讀取，當次 CTB 將使用編輯後的天數。")
+
+
+def prepare_raken_ctb_settings_for_gui(
+    input_root: Path,
+    *,
+    parent=None,
+    on_cancel=None,
+    on_confirm=None,
+) -> bool:
+    """Prepare the RAKEN Vendor Code editor, optionally embedding it in the GUI."""
+    input_dir = input_root / "RAKEN" / "CTB"
+    try:
+        source_path = find_raken_ctb_workbook(input_dir)
+        detected_codes = read_raken_ctb_vendor_codes(source_path)
+    except Exception as exc:  # pragma: no cover - source checklist normally catches this first
+        warn(f"RAKEN CTB 無法讀取 Vendor Code 設定：{_error_message(exc)}")
+        return False
+    settings = sync_ctb_eta_config(
+        project_root(),
+        detected_codes,
+        config_file_name=ctb_eta_config_file_name("RAKEN"),
+    )
+    if parent is None:
+        edited = _show_ctb_eta_settings_dialog(settings, "RAKEN", "Vendor Code")
+        return edited is not None
+    panel_ready = _show_ctb_eta_settings_dialog(
+        settings,
+        "RAKEN",
+        "Vendor Code",
+        parent=parent,
+        on_cancel=on_cancel,
+        on_confirm=on_confirm,
+    )
+    return panel_ready is True
 
 
 def build_run_contexts(args) -> list[RunContext]:
@@ -1715,6 +1956,9 @@ def build_run_contexts(args) -> list[RunContext]:
         customer_dir = args.input_dir / customer["name"]
         customer_dir.mkdir(parents=True, exist_ok=True)
         if customer["name"].casefold() == "avtc":
+            (customer_dir / "DPS_PP").mkdir(parents=True, exist_ok=True)
+            (customer_dir / "CTB").mkdir(parents=True, exist_ok=True)
+        elif customer["name"].casefold() == "raken":
             (customer_dir / "DPS_PP").mkdir(parents=True, exist_ok=True)
             (customer_dir / "CTB").mkdir(parents=True, exist_ok=True)
 
@@ -1751,6 +1995,17 @@ def build_run_contexts(args) -> list[RunContext]:
             if has_excel_files(customer_dir):
                 args.context_warnings.append(
                     "AVTC/input 根目錄仍有 Excel；這些檔案不會處理，"
+                    f"請依模式放入 {customer_dir / 'DPS_PP'} 或 {customer_dir / 'CTB'}。"
+                )
+        elif customer["name"].casefold() == "raken":
+            mode_name = "CTB" if getattr(args, "raken_mode", "dps-pp") == "ctb" else "DPS_PP"
+            input_dir = customer_dir / mode_name
+            out_dir = args.out_dir / customer["name"] / mode_name
+            (customer_dir / "DPS_PP").mkdir(parents=True, exist_ok=True)
+            (customer_dir / "CTB").mkdir(parents=True, exist_ok=True)
+            if has_excel_files(customer_dir):
+                args.context_warnings.append(
+                    "RAKEN/input 根目錄仍有 Excel；這些檔案不會處理，"
                     f"請依模式放入 {customer_dir / 'DPS_PP'} 或 {customer_dir / 'CTB'}。"
                 )
         else:
@@ -2329,6 +2584,74 @@ def run_avtc_ctb_report(
         }
 
 
+def run_raken_direct_ctb_report(
+    args,
+    context: RunContext,
+    progress: Progress | None = None,
+) -> dict:
+    """Run the independent RAKEN CTB workflow without DPS+PP prerequisites."""
+    out_path = context.out_dir / CTB_OUTPUT_NAME
+    eta_out_path = context.out_dir / ETA_OUTPUT_NAME
+    title = f"{context.label} CTB"
+    progress_steps_done = 0
+
+    def progress_step(label: str) -> None:
+        nonlocal progress_steps_done
+        if progress is not None:
+            progress.step(label)
+        progress_steps_done += 1
+
+    context.out_dir.mkdir(parents=True, exist_ok=True)
+    progress_step(f"{title}: 檢查來源")
+    try:
+        input_path = find_raken_ctb_workbook(context.input_dir)
+        settings = _ctb_eta_settings_for_context(args, context)
+        lead_days = settings.get("lead_days_by_supplier_site", {})
+        progress_step(f"{title}: 產出 CTB")
+        info = generate_direct_raken_ctb(
+            input_path,
+            out_path,
+            eta_out_path,
+            lead_days_by_vendor_code=lead_days,
+            default_lead_days=settings.get("default_lead_days", DEFAULT_CTB_ETA_LEAD_DAYS),
+            eta_progress_callback=lambda: progress_step(f"{context.label} ETA: 產出報表"),
+        )
+        log(f"\n--- {title} ---")
+        log(f"  CTB 來源        ：{info['source'].name}")
+        log("  Vendor Code 規則：英數混合；純數字不列入提前天數選單")
+        log("  ETA 規則        ：只有 ETA 且 OPO > 0 的列可新增 ETA；OPO 空白／0 保留原值但不新增")
+        log("  不足量分配      ：依各 Vendor Code 的 OPO 比例分配，並處理整數餘數")
+        log(
+            f"  輸出            ：{info['groups']} 個 Balance 群組，"
+            f"Demand {info['demand_rows']} 列，ETA {info['eta_rows']} 列，"
+            f"Balance {info['balance_rows']} 列，期間 {info['periods']} 欄"
+        )
+        log(f"  Vendor Code      ：{len(info['vendor_codes'])} 個，提前天數設定 {len(lead_days)} 項")
+        log(f"  產出檔          ：{out_path}")
+        log(f"  ETA 產出檔      ：{eta_out_path}（{info['generated_eta_rows']} 列）")
+        for warning_message in info.get("warnings", ()):
+            warn(f"{title}：{warning_message}")
+        return {
+            "customer": context.name,
+            "kind": "CTB",
+            "ok": True,
+            "output": out_path,
+            "eta_output": eta_out_path,
+        }
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 - keep per-customer summary behavior
+        while progress_steps_done < 3:
+            progress_step(f"{title}: 略過報表")
+        warn(f"{title} 無法產出，已略過。原因：{_error_message(exc)}")
+        return {
+            "customer": context.name,
+            "kind": "CTB",
+            "ok": False,
+            "error": _error_message(exc),
+            "output": out_path,
+            "stale_output": out_path.exists(),
+        }
+
+
 def run_ctb_report(
     args,
     context: RunContext,
@@ -2338,6 +2661,8 @@ def run_ctb_report(
 ) -> dict:
     if context.name.casefold() == "avtc" and getattr(args, "avtc_mode", "dps-pp") == "ctb":
         return run_avtc_ctb_report(args, context, progress)
+    if context.name.casefold() == "raken" and getattr(args, "raken_mode", "dps-pp") == "ctb":
+        return run_raken_direct_ctb_report(args, context, progress)
 
     out_path = context.out_dir / CTB_OUTPUT_NAME
     eta_out_path = context.out_dir / ETA_OUTPUT_NAME
@@ -2363,111 +2688,11 @@ def run_ctb_report(
                 "CTB 找不到本次 DPS+PP 的 cutoff 日期，"
                 "為避免套用錯誤 Balance 規則已停止產出"
             )
-        is_raken = context.name.casefold() == "raken"
-        if is_raken:
-            eta_settings = _ctb_eta_settings_for_context(args, context)
-            eta_default_days = eta_settings["default_lead_days"]
-            eta_lead_days_by_site = eta_settings["lead_days_by_supplier_site"]
-            eta_config_path = eta_settings["path"]
-        else:
-            # AVTC now reads the lead-time category from CTB column E.  Keep
-            # the old arguments available for the shared API, but do not load
-            # or apply Supplier-site ETA settings for this customer.
-            eta_default_days = DEFAULT_CTB_ETA_LEAD_DAYS
-            eta_lead_days_by_site = {}
-            eta_config_path = None
-
-        if context.name.casefold() == "raken":
-            reference_path = find_raken_reference_workbook(context.input_dir)
-            shortage_path = find_raken_shortage_workbook(context.input_dir)
-            progress_step(f"{title}: 產出 CTB")
-            info = generate_raken_ctb(
-                dps_pp_path=dps_pp_path,
-                reference_path=reference_path,
-                shortage_path=shortage_path,
-                output_path=out_path,
-                eta_output_path=eta_out_path,
-                dps_cutoff_end=dps_cutoff_end,
-                default_eta_lead_days=eta_default_days,
-                eta_lead_days_by_supplier_site=eta_lead_days_by_site,
-                eta_progress_callback=lambda: progress_step(f"{eta_title}: 產出報表"),
-            )
-            log(f"\n--- {title} ---")
-            log(f"  DPS+PP 來源     ：{info['dps_pp_source'].name}")
-            has_ctb_sheet = bool(info.get("has_ctb_sheet"))
-            if has_ctb_sheet:
-                log(
-                    f"  CTB 參考來源    ：{info['reference_source'].name}"
-                    "（讀取 demand / CTB / PO，沿用 CTB sheet 版型；不複製原始內容）"
-                )
-            else:
-                log(
-                    f"  CTB 參考來源    ：{info['reference_source'].name}"
-                    "（讀取 demand / PO；未提供 CTB sheet，程式新建欄位標題版型）"
-                )
-            log(f"  shortage 來源   ：{info['shortage_source'].name}（over shortage）")
-            if has_ctb_sheet:
-                log("  B 欄料號        ：DPS+PP FG → demand PART_NO → CTB sheet B/F 展開")
-                log("  料號排序        ：可計算料號依 input CTB 群組/來源列順序；缺 mapping 成品置於末端")
-                log("  A/C/E/F/I       ：取 input CTB sheet 對應欄位；J 欄固定留白")
-                log("  BOM 用量        ：使用光學 CTB CTB sheet 的 F 欄；demand 特别用量忽略")
-            else:
-                log("  B 欄料號        ：DPS+PP FG → demand PART_NO")
-                log("  料號排序        ：依 demand 來源列順序；缺 mapping 成品置於末端")
-                log("  A/C/E/I/J       ：未提供 CTB sheet，資料列留白")
-                log("  BOM 用量        ：使用 demand 特别用量 欄")
-            log("  Open PO         ：使用 PO sheet 實際子件數量；Supplier site 由 ERP Price Vendor Site 對應")
-            log(f"  Balance 初始需求：只加總至 DPS cutoff {dps_cutoff_end}")
-            log(
-                f"  ETA 日期規則    ：逐筆模擬 Balance，第一個負值期間依 Supplier site 往前"
-                f" {eta_default_days} 個日曆日（未覆寫時）"
-            )
-            log(
-                f"  ETA Supplier site 覆寫：{len(eta_lead_days_by_site)} 項，"
-                f"設定檔 {eta_config_path}"
-            )
-            shortage_count = str(info["over_shortage_rows"])
-            if info.get("over_shortage_source_rows") != info["over_shortage_rows"]:
-                shortage_count = f"{info['over_shortage_rows']}/{info['over_shortage_source_rows']}"
-            open_po_count = str(info["open_po_rows"])
-            if info.get("open_po_source_rows") != info["open_po_rows"]:
-                open_po_count = f"{info['open_po_rows']}/{info['open_po_source_rows']}"
-            log(
-                f"  輸入資料        ：BOM {info['bom_rows']} 列，"
-                f"over shortage {shortage_count} 列，"
-                f"open po {open_po_count} 列"
-            )
-            log(
-                f"  輸出            ：{info['parts']} 個料號，"
-                f"Demand {info['demand_rows']} 列，"
-                f"ETA {info['eta_rows']} 列，"
-                f"other {info['other_rows']} 列，"
-                f"Balance {info['balance_rows']} 列，"
-                f"期間 {info['periods']} 欄"
-            )
-            if info.get("placeholder_parts"):
-                log(
-                    "  缺 mapping 顯示 ："
-                    f"{info['placeholder_parts']} 個 DPS+PP 成品以空白計算列輸出，方便補資料"
-                )
-            log("  輸出內容        ：僅 CTB 工作表")
-            log(f"  產出檔          ：{out_path}")
-            if info.get("eta_output"):
-                log(
-                    f"  ETA 產出檔      ：{info['eta_output']}（"
-                    f"{info['eta_report_rows']} 列，期間 {info['eta_report_periods']} 欄）"
-                )
-            for warning_message in info.get("warnings", []):
-                warn(f"{title}：{warning_message}")
-            if args.compare:
-                warn(f"{title} 目前尚未支援 CTB 逐格對帳，已略過 --compare。")
-            return {
-                "customer": context.name,
-                "kind": "CTB",
-                "ok": True,
-                "output": out_path,
-                "eta_output": info.get("eta_output"),
-            }
+        # RAKEN's former reference/shortage/Supplier-site CTB path was
+        # intentionally removed from the active runner.  RAKEN CTB is routed
+        # above to run_raken_direct_ctb_report and never depends on DPS+PP.
+        eta_default_days = DEFAULT_CTB_ETA_LEAD_DAYS
+        eta_lead_days_by_site = {}
 
         bom_path = find_workbook_with_sheet(context.input_dir, "BOM1", f"{title} BOM1")
         open_po_path = find_workbook_with_sheet(context.input_dir, "open po", f"{title} open po")
@@ -2530,28 +2755,18 @@ def run_ctb_report(
             f"期間 {info['periods']} 欄"
             f"{template_rows_text}"
         )
-        if is_raken:
-            log(
-                f"  ETA 日期規則    ：逐筆模擬 Balance，第一個負值期間依 Supplier site 往前"
-                f" {eta_default_days} 個日曆日（未覆寫時）"
-            )
-            log(
-                f"  ETA Supplier site 覆寫：{len(eta_lead_days_by_site)} 項，"
-                f"設定檔 {eta_config_path}"
-            )
-        else:
-            log(
-                "  ETA 日期規則    ：先以 ETA 全部為空計算 Balance；每次從目前第一個負值期間"
-                "依 E 欄類型往前回推補入 ETA，再重新計算後續負值，直到沒有可處理負值"
-            )
-            log(
-                "  ETA 提前天數    ："
-                f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
-                f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
-                f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
-                "每次 ETA 數量填入當次負 Balance 的絕對值，可在同一料號產生多筆 ETA"
-            )
-            log("  MOQ             ：保留 CTB 版型內容，目前不參與 ETA 計算")
+        log(
+            "  ETA 日期規則    ：先以 ETA 全部為空計算 Balance；每次從目前第一個負值期間"
+            "依 E 欄類型往前回推補入 ETA，再重新計算後續負值，直到沒有可處理負值"
+        )
+        log(
+            "  ETA 提前天數    ："
+            f"SET={AVTC_ETA_LEAD_DAYS['set']}、"
+            f"SMT={AVTC_ETA_LEAD_DAYS['smt']}、"
+            f"JIT={AVTC_ETA_LEAD_DAYS['jit']} 個日曆日；"
+            "每次 ETA 數量填入當次負 Balance 的絕對值，可在同一料號產生多筆 ETA"
+        )
+        log("  MOQ             ：保留 CTB 版型內容，目前不參與計算")
         log(f"  產出檔          ：{out_path}")
         if info.get("eta_output"):
             log(
@@ -2621,7 +2836,8 @@ def run_reports(args) -> bool:
     if not contexts:
         log(
             "\n找不到任何可處理的 Excel。AVTC 請將檔案放入 "
-            "input/AVTC/DPS_PP 或 input/AVTC/CTB；RAKEN 請放入 input/RAKEN。"
+            "input/AVTC/DPS_PP 或 input/AVTC/CTB；RAKEN 請依模式放入 "
+            "input/RAKEN/DPS_PP 或 input/RAKEN/CTB。"
         )
         return False
 
@@ -2635,11 +2851,11 @@ def run_reports(args) -> bool:
 
     tasks = []
     for context in contexts:
-        avtc_ctb_only = (
-            context.name.casefold() == "avtc"
-            and getattr(args, "avtc_mode", "dps-pp") == "ctb"
+        ctb_only = (
+            (context.name.casefold() == "avtc" and getattr(args, "avtc_mode", "dps-pp") == "ctb")
+            or (context.name.casefold() == "raken" and getattr(args, "raken_mode", "dps-pp") == "ctb")
         )
-        if avtc_ctb_only:
+        if ctb_only:
             if not args.skip_ctb:
                 tasks.append((context, "CTB", run_ctb_report))
             continue
@@ -2663,6 +2879,9 @@ def run_reports(args) -> bool:
             needs_dps_pp_gate = not (
                 context.name.casefold() == "avtc"
                 and getattr(args, "avtc_mode", "dps-pp") == "ctb"
+            ) and not (
+                context.name.casefold() == "raken"
+                and getattr(args, "raken_mode", "dps-pp") == "ctb"
             )
             if (
                 runner is run_ctb_report
@@ -2764,6 +2983,19 @@ def main(argv: Sequence[str] | None = None, *, gui_mode: bool = False) -> int:
             # Keep existing non-interactive commands compatible: AVTC without
             # an explicit mode continues to mean the DPS+PP workflow.
             args.avtc_mode = "dps-pp"
+        if should_prompt_raken_mode(args):
+            if is_frozen_app() and sys.platform.startswith("win"):
+                selected_raken_mode = select_raken_mode_dialog()
+            else:
+                selected_raken_mode = select_raken_mode_cli()
+            if selected_raken_mode is None:
+                print("使用者取消本次執行。", flush=True)
+                return 0
+            args.raken_mode = selected_raken_mode
+        elif args.raken_mode is None:
+            # Preserve non-interactive commands: RAKEN without an explicit
+            # mode continues to mean the DPS_PP workflow.
+            args.raken_mode = "dps-pp"
         apply_raken_dps_pp_weeks_selection(args)
         ok = run_reports(args)
         return 0 if ok else 1

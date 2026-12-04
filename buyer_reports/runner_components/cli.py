@@ -31,6 +31,10 @@ def build_parser(project_root: Path) -> argparse.ArgumentParser:
         "--avtc-mode", choices=("dps-pp", "ctb"), default=None,
         help="AVTC 報表模式：dps-pp 產出 DPS/PP/DPS+PP，ctb 只由 CTB 版型排程並產出 CTB/ETA；省略時由介面選擇",
     )
+    parser.add_argument(
+        "--raken-mode", choices=("dps-pp", "ctb"), default=None,
+        help="RAKEN 報表模式：dps-pp 產出 DPS/PP/DPS+PP，ctb 直接由 RAKEN CTB 原檔排程；省略時由介面選擇",
+    )
     parser.add_argument("--dps", type=Path, default=None, help="DPS 來源檔；省略時於輸入資料夾自動尋找")
     parser.add_argument("--pp", type=Path, default=None, help="PP 來源檔；省略時於輸入資料夾自動尋找")
     parser.add_argument("--skip-dps", action="store_true", help="不產生 DPS 報表")

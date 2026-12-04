@@ -15,7 +15,7 @@ from .ctb import validate_avtc_ctb_date_order, workbook_is_avtc_schedulable_temp
 from .common import load_sheet_detection_config
 from .dps import read_dps_data
 from .pp import read_pp_data
-from .raken_adapter import find_raken_reference_workbook, find_raken_shortage_workbook
+from .raken_ctb import find_raken_ctb_workbook
 
 
 @dataclass(frozen=True)
@@ -149,30 +149,16 @@ def _check_ctb(folder: Path) -> SourceCheck:
     return SourceCheck("ctb", "CTB 排程原檔", "missing", detail, tuple(candidates))
 
 
-def _check_raken_reference(folder: Path) -> SourceCheck:
+def _check_raken_ctb(folder: Path) -> SourceCheck:
     try:
-        path = find_raken_reference_workbook(folder)
-    except Exception as exc:  # noqa: BLE001 - display the actionable reason
-        return SourceCheck("raken-reference", "RAKEN 參考檔", "missing", str(exc))
+        path = find_raken_ctb_workbook(folder)
+    except Exception as exc:  # noqa: BLE001 - checklist should show the actionable reason
+        return SourceCheck("raken-ctb", "RAKEN CTB 原檔", "missing", str(exc))
     return SourceCheck(
-        "raken-reference",
-        "RAKEN 參考檔",
+        "raken-ctb",
+        "RAKEN CTB 原檔",
         "ok",
-        f"已辨識 demand + PO 工作表：{path.name}",
-        (path,),
-    )
-
-
-def _check_raken_shortage(folder: Path) -> SourceCheck:
-    try:
-        path = find_raken_shortage_workbook(folder)
-    except Exception as exc:  # noqa: BLE001 - display the actionable reason
-        return SourceCheck("raken-shortage", "RAKEN shortage 檔", "missing", str(exc))
-    return SourceCheck(
-        "raken-shortage",
-        "RAKEN shortage 檔",
-        "ok",
-        f"已辨識 over shortage 工作表：{path.name}",
+        f"已辨識 CTB 工作表與 Vendor Code/OPO/日期期間：{path.name}",
         (path,),
     )
 
@@ -180,8 +166,8 @@ def _check_raken_shortage(folder: Path) -> SourceCheck:
 def check_sources(customer: str, mode: str, input_root: Path) -> tuple[SourceCheck, ...]:
     """Return the checklist for one selected workflow.
 
-    ``mode`` is only relevant to AVTC.  All checks are read-only and deliberately
-    use the same recognisers as the report generation code.
+    ``mode`` selects the source layout for AVTC and RAKEN.  All checks are
+    read-only and deliberately use the same recognisers as report generation.
     """
 
     customer_key = customer.strip().casefold()
@@ -192,8 +178,10 @@ def check_sources(customer: str, mode: str, input_root: Path) -> tuple[SourceChe
             return (_check_ctb(folder),)
         return (_check_dps(folder, config), _check_pp(folder, config))
     if customer_key == "raken":
-        folder = input_root / "RAKEN"
-        return (_check_raken_reference(folder), _check_raken_shortage(folder))
+        if mode == "ctb":
+            return (_check_raken_ctb(input_root / "RAKEN" / "CTB"),)
+        folder = input_root / "RAKEN" / "DPS_PP"
+        return (_check_dps(folder, config), _check_pp(folder, config))
     return (
         SourceCheck("customer", "工廠", "error", f"不支援的工廠選擇：{customer}"),
     )

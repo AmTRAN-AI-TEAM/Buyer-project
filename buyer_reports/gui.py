@@ -95,7 +95,25 @@ class BuyerReportsApp:
         self.root.bind("<Configure>", self._resize_background, add="+")
         self._resize_background()
         self.content = tk.Frame(self.root, bg=PANEL, bd=0, highlightthickness=0)
-        self.content.place(relx=0.5, rely=0.635, relwidth=0.845, relheight=0.615, anchor="center")
+        self._set_content_layout()
+
+    def _set_content_layout(self, *, expanded: bool = False) -> None:
+        if expanded:
+            self.content.place_configure(
+                relx=0.5,
+                rely=0.60,
+                relwidth=0.94,
+                relheight=0.78,
+                anchor="center",
+            )
+        else:
+            self.content.place_configure(
+                relx=0.5,
+                rely=0.635,
+                relwidth=0.845,
+                relheight=0.615,
+                anchor="center",
+            )
 
     def _resize_background(self, _event=None) -> None:
         if self._background_original is None:
@@ -111,16 +129,72 @@ class BuyerReportsApp:
     def _clear_content(self) -> None:
         for child in self.content.winfo_children():
             child.destroy()
+        for row in range(10):
+            self.content.rowconfigure(row, weight=0, minsize=0)
+        self.content.columnconfigure(0, weight=1, minsize=0)
+        self._set_content_layout()
 
-    def _header(self, step: str, title: str, subtitle: str = "", *, centered: bool = False) -> None:
+    def _header(
+        self,
+        step: str,
+        title: str,
+        subtitle: str = "",
+        *,
+        centered: bool = False,
+        compact: bool = False,
+    ) -> None:
         self.content.columnconfigure(0, weight=1)
         anchor = "center" if centered else "w"
         sticky = "ew" if centered else "w"
+        side_padding = 30 if compact else 36
         if step:
-            tk.Label(self.content, text=step, bg=PANEL, fg=GOLD, font=("Microsoft JhengHei UI", 12, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=0, column=0, sticky=sticky, padx=36, pady=(24, 2))
-        tk.Label(self.content, text=title, bg=PANEL, fg=NAVY_DARK, font=("Microsoft JhengHei UI", 30, "bold"), anchor=anchor, justify="center" if centered else "left").grid(row=1, column=0, sticky=sticky, padx=36, pady=(24, 0) if not step else 0)
+            tk.Label(
+                self.content,
+                text=step,
+                bg=PANEL,
+                fg=GOLD,
+                font=("Microsoft JhengHei UI", 10 if compact else 12, "bold"),
+                anchor=anchor,
+                justify="center" if centered else "left",
+            ).grid(
+                row=0,
+                column=0,
+                sticky=sticky,
+                padx=side_padding,
+                pady=(12, 1) if compact else (24, 2),
+            )
+        tk.Label(
+            self.content,
+            text=title,
+            bg=PANEL,
+            fg=NAVY_DARK,
+            font=("Microsoft JhengHei UI", 24 if compact else 30, "bold"),
+            anchor=anchor,
+            justify="center" if centered else "left",
+        ).grid(
+            row=1,
+            column=0,
+            sticky=sticky,
+            padx=side_padding,
+            pady=(12, 0) if compact and not step else (24, 0) if not step else 0,
+        )
         if subtitle:
-            tk.Label(self.content, text=subtitle, bg=PANEL, fg=MUTED, font=("Microsoft JhengHei UI", 13), anchor=anchor, justify="center" if centered else "left", wraplength=900).grid(row=2, column=0, sticky=sticky, padx=36, pady=(5, 14))
+            tk.Label(
+                self.content,
+                text=subtitle,
+                bg=PANEL,
+                fg=MUTED,
+                font=("Microsoft JhengHei UI", 11 if compact else 13),
+                anchor=anchor,
+                justify="center" if centered else "left",
+                wraplength=900,
+            ).grid(
+                row=2,
+                column=0,
+                sticky=sticky,
+                padx=side_padding,
+                pady=(3, 6) if compact else (5, 14),
+            )
 
     def _show_welcome(self) -> None:
         self._clear_content()
@@ -137,7 +211,7 @@ class BuyerReportsApp:
         body = tk.Frame(self.content, bg=PANEL)
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(12, 0))
         self.content.rowconfigure(3, weight=1)
-        for col, (label, value, desc) in enumerate((("AVTC", "AVTC", "DPS+PP 報表或 CTB 排程"), ("RAKEN", "RAKEN", "沿用 RAKEN 既有報表流程"))):
+        for col, (label, value, desc) in enumerate((("AVTC", "AVTC", "DPS+PP 報表或 CTB 排程"), ("RAKEN", "RAKEN", "DPS_PP 報表或 Vendor Code CTB 排程"))):
             body.columnconfigure(col, weight=1)
             card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
             card.grid(row=0, column=col, padx=10, ipadx=30, ipady=20, sticky="n")
@@ -151,7 +225,7 @@ class BuyerReportsApp:
             self._show_avtc_mode()
         else:
             self.mode = ""
-            self._show_input_check()
+            self._show_raken_mode()
 
     def _show_avtc_mode(self) -> None:
         self._clear_content()
@@ -171,19 +245,41 @@ class BuyerReportsApp:
         self.mode = mode
         self._show_input_check()
 
+    def _show_raken_mode(self) -> None:
+        self._clear_content()
+        self._header("STEP 02 / RAKEN", "請選擇報表類型", "RAKEN 的 DPS_PP 與 CTB 是兩條獨立流程。")
+        body = tk.Frame(self.content, bg=PANEL)
+        body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(8, 0))
+        self.content.rowconfigure(3, weight=1)
+        for col, (label, value, desc) in enumerate((
+            ("整理DPS_PP", "dps-pp", "輸入 RAKEN DPS、PP 原始檔，產出 DPS、PP、DPS_PP。"),
+            ("整理CTB排程", "ctb", "直接讀取 RAKEN CTB，依 Vendor Code 與 OPO 比例產出 CTB/ETA。"),
+        )):
+            body.columnconfigure(col, weight=1)
+            card = tk.Frame(body, bg=CREAM, highlightthickness=1, highlightbackground="#d4bb98")
+            card.grid(row=0, column=col, padx=10, ipadx=24, ipady=20, sticky="n")
+            tk.Label(card, text=label, bg=CREAM, fg=NAVY, font=("Microsoft JhengHei UI", 20, "bold")).pack(padx=26, pady=(12, 8))
+            tk.Label(card, text=desc, bg=CREAM, fg=MUTED, justify="left", wraplength=310, font=("Microsoft JhengHei UI", 12)).pack(padx=26, pady=(0, 16))
+            tk.Button(card, text="選擇並檢查輸入", command=lambda selected=value: self._choose_mode(selected), width=22, bg=NAVY, fg="white", activebackground=GOLD, relief="flat", font=("Microsoft JhengHei UI", 12, "bold"), cursor="hand2").pack(pady=(0, 12))
+
     def _input_folder(self) -> Path:
         if self.customer == "AVTC":
             return self.input_root / "AVTC" / ("CTB" if self.mode == "ctb" else "DPS_PP")
-        return self.input_root / "RAKEN"
+        return self.input_root / "RAKEN" / ("CTB" if self.mode == "ctb" else "DPS_PP")
 
     def _output_folder(self) -> Path:
         if self.customer == "AVTC":
             return self.output_root / "AVTC" / ("CTB" if self.mode == "ctb" else "DPS_PP")
-        return self.output_root / "RAKEN"
+        return self.output_root / "RAKEN" / ("CTB" if self.mode == "ctb" else "DPS_PP")
 
     def _show_input_check(self) -> None:
         self._clear_content()
-        self._header("STEP 03 / 輸入檢查", "確認輸入檔案", "請將excel拖入下方輸入區")
+        subtitle = (
+            "檢查通過後，下一步設定 Vendor Code 提前天數。"
+            if self.customer == "RAKEN" and self.mode == "ctb"
+            else "請將excel拖入下方輸入區"
+        )
+        self._header("STEP 03 / 輸入檢查", "確認輸入檔案", subtitle)
         paths = tk.Frame(self.content, bg=PANEL)
         paths.grid(row=3, column=0, sticky="ew", padx=36)
         paths.columnconfigure(1, weight=1)
@@ -215,7 +311,12 @@ class BuyerReportsApp:
         tk.Button(button_bar, text="返回上一步", command=self._back, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold")).pack(side="left")
         self.rescan_button = tk.Button(button_bar, text="重新檢查", command=self._start_source_check, width=14, bg=CREAM, fg=NAVY, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
         self.rescan_button.pack(side="left", padx=(8, 0))
-        self.start_button = tk.Button(button_bar, text="確認無誤，開始執行", command=self._start, width=24, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
+        action_label = (
+            "設定 Vendor Code 並繼續"
+            if self.customer == "RAKEN" and self.mode == "ctb"
+            else "確認無誤，開始執行"
+        )
+        self.start_button = tk.Button(button_bar, text=action_label, command=self._start, width=24, relief="flat", font=("Microsoft JhengHei UI", 10, "bold"))
         self.start_button.pack(side="left", padx=(8, 0))
         self._set_start_button_state(False)
         self._start_source_check()
@@ -333,10 +434,44 @@ class BuyerReportsApp:
         self._set_check_message("格式檢查完成，可以開始執行。" if can_start else "格式檢查未通過，請依上方原因修正後重新檢查。", GREEN if can_start else RED)
 
     def _back(self) -> None:
-        self._show_avtc_mode() if self.customer == "AVTC" else self._show_customer()
+        self._show_avtc_mode() if self.customer == "AVTC" else self._show_raken_mode()
 
     def _start(self) -> None:
         if self.running or not self.checks or any(item.blocks_run for item in self.checks):
+            return
+        if self.customer == "RAKEN" and self.mode == "ctb":
+            self._show_raken_ctb_settings()
+            return
+        self._begin_run()
+
+    def _show_raken_ctb_settings(self) -> None:
+        self._clear_content()
+        self._header(
+            "STEP 04 / RAKEN CTB ETA",
+            "設定 Vendor Code 提前天數",
+            "可搜尋與排序 Vendor Code，設定預設或個別提前天數後開始排程。",
+            compact=True,
+        )
+        self.content.rowconfigure(3, weight=1)
+        settings_host = tk.Frame(self.content, bg=PANEL)
+        settings_host.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 6))
+        settings_host.columnconfigure(0, weight=1)
+        settings_host.rowconfigure(0, weight=1)
+        if not runner.prepare_raken_ctb_settings_for_gui(
+            self.input_root,
+            parent=settings_host,
+            on_cancel=self._show_input_check,
+            on_confirm=lambda _settings: self._begin_run(),
+        ):
+            messagebox.showerror(
+                "Vendor Code 設定錯誤",
+                "無法從 RAKEN CTB 載入 Vendor Code，請返回輸入檢查並重新檢查來源檔。",
+                parent=self.root,
+            )
+            self._show_input_check()
+
+    def _begin_run(self) -> None:
+        if self.running:
             return
         self.running = True
         self._show_running()
@@ -346,7 +481,8 @@ class BuyerReportsApp:
     def _show_running(self) -> None:
         self._clear_content()
         mode_label = "整理DPS+PP" if self.mode == "dps-pp" else "整理CTB排程" if self.mode == "ctb" else "RAKEN 報表"
-        self._header("STEP 04 / 執行中", f"正在{mode_label}", "請稍候，Excel 整理期間可以從下方查看目前階段與處理紀錄。")
+        step = "STEP 05 / 執行中" if self.customer == "RAKEN" and self.mode == "ctb" else "STEP 04 / 執行中"
+        self._header(step, f"正在{mode_label}", "請稍候，Excel 整理期間可以從下方查看目前階段與處理紀錄。")
         body = tk.Frame(self.content, bg=PANEL)
         body.grid(row=3, column=0, sticky="nsew", padx=36, pady=(8, 20))
         self.content.rowconfigure(3, weight=1)
@@ -381,6 +517,8 @@ class BuyerReportsApp:
             argv = ["--customer", self.customer, "--quiet"]
             if self.customer == "AVTC":
                 argv.extend(["--avtc-mode", self.mode])
+            else:
+                argv.extend(["--raken-mode", self.mode])
             self.events.put(("done", runner.main(argv, gui_mode=True)))
         except Exception as exc:  # noqa: BLE001
             self.events.put(("done", 1, str(exc)))
@@ -391,7 +529,8 @@ class BuyerReportsApp:
         self.running = False
         self._clear_content()
         if code == 0:
-            self._header("STEP 05 / 完成", "報表已完成", "可以開啟輸出資料夾查看本次產出。")
+            step = "STEP 06 / 完成" if self.customer == "RAKEN" and self.mode == "ctb" else "STEP 05 / 完成"
+            self._header(step, "報表已完成", "可以開啟輸出資料夾查看本次產出。")
             color, text = GREEN, f"產出位置：{self._output_folder()}"
         else:
             self._header("執行結果", "報表產生失敗", "輸入檔或 Excel 內容可能在執行時出現問題。")

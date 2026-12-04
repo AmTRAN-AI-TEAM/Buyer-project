@@ -66,15 +66,19 @@ if not exist release\BuyerReports\input\AVTC mkdir release\BuyerReports\input\AV
 if not exist release\BuyerReports\input\AVTC\DPS_PP mkdir release\BuyerReports\input\AVTC\DPS_PP
 if not exist release\BuyerReports\input\AVTC\CTB mkdir release\BuyerReports\input\AVTC\CTB
 if not exist release\BuyerReports\input\RAKEN mkdir release\BuyerReports\input\RAKEN
+if not exist release\BuyerReports\input\RAKEN\DPS_PP mkdir release\BuyerReports\input\RAKEN\DPS_PP
+if not exist release\BuyerReports\input\RAKEN\CTB mkdir release\BuyerReports\input\RAKEN\CTB
 if not exist release\BuyerReports\output mkdir release\BuyerReports\output
 if not exist release\BuyerReports\output\AVTC mkdir release\BuyerReports\output\AVTC
 if not exist release\BuyerReports\output\AVTC\DPS_PP mkdir release\BuyerReports\output\AVTC\DPS_PP
 if not exist release\BuyerReports\output\AVTC\CTB mkdir release\BuyerReports\output\AVTC\CTB
 if not exist release\BuyerReports\output\RAKEN mkdir release\BuyerReports\output\RAKEN
+if not exist release\BuyerReports\output\RAKEN\DPS_PP mkdir release\BuyerReports\output\RAKEN\DPS_PP
+if not exist release\BuyerReports\output\RAKEN\CTB mkdir release\BuyerReports\output\RAKEN\CTB
 copy /Y "Windows執行檔(exe)使用說明.txt" "release\BuyerReports\Windows執行檔(exe)使用說明.txt" >nul
 copy /Y "buyer_reports.ini" "release\BuyerReports\buyer_reports.ini" >nul
 if exist "AVTC_ctb_eta_days.ini" copy /Y "AVTC_ctb_eta_days.ini" "release\BuyerReports\AVTC_ctb_eta_days.ini" >nul
-if exist "Raken_ctb_eta_days.ini" copy /Y "Raken_ctb_eta_days.ini" "release\BuyerReports\Raken_ctb_eta_days.ini" >nul
+if exist "Raken_ctb_vendor_code_days.ini" copy /Y "Raken_ctb_vendor_code_days.ini" "release\BuyerReports\Raken_ctb_vendor_code_days.ini" >nul
 
 echo.
 echo Done.

@@ -31,23 +31,23 @@ DPS+PP：
 2. 週別採 buyer week：週六到週五。例如 2026-08-08 到 2026-08-14 是 WK33。
 3. 自動判斷目前週時，週六到週四用執行日所在 buyer week；週五會提前使用隔天週六的新 buyer week。例如 2026-08-15 到 2026-08-20 會用 WK34，2026-08-21 會提前用 WK35。
 4. AVTC 預設 DPS 保留含目前 buyer week 共 5 週；例如目前 WK34，DPS 到 WK38，PP 從 WK39 開始。
-5. RAKEN 的 DPS 保留週數可在 INI 設定；雙擊 exe 時若 input/RAKEN 有 Excel，會先跳出視窗讓使用者選擇 RAKEN 保留 2 / 3 / 4 週。
+5. RAKEN 的 DPS 保留週數可在 INI 設定；選擇 RAKEN DPS_PP 且 input/RAKEN/DPS_PP 有 Excel 時，雙擊 exe 會先跳出視窗讓使用者選擇 RAKEN 保留 2 / 3 / 4 週。
 6. DPS 若在 PP 接續週含之後仍有數字，AVTC 會併入 DPS 保留週的最後一天；RAKEN 會排除截止日之後的 DPS，由 PP 接續週接手，避免重複。
 7. RAKEN 非樞紐 PP 若有 Base on model，DPS+PP A 欄會顯示該值；同名顯示列仍分開保留，不會因名稱替換合併數值。
 8. 若來源檔內有 BOM1 工作表，程式會用 BOM1 的 B 欄料號對應 H 欄 vendor 寫入 BOM；若沒有，BOM 欄留空。
 
 CTB：
-1. AVTC 若同一個客戶資料夾內有 BOM1、open po、over shortage 工作表，且本次 DPS+PP.xlsx 成功產出，會額外產出 CTB.xlsx 與獨立 ETA.xlsx；RAKEN 若有含 demand / PO 的參考檔與 shortage.xlsx，也會依 RAKEN 專用規則產出 CTB.xlsx 與 ETA.xlsx。AVTC 與 RAKEN 各自產出，不會合併成總表。
-2. AVTC 的 BOM1 用來將 DPS+PP 的成品需求依 USE 展開成子件需求；RAKEN 則由 demand 的 FG PN 對到 PART_NO，有 CTB sheet 時用 CTB F 欄用量與展開關係，沒有 CTB sheet 時用 demand 的 特别用量。
-3. over shortage 用來取得 shortage 起始值；來源 sheet 必須有 Part No 與 OVER SHORTAGE / Over Shortage 欄，程式會直接使用該欄作為 CTB 的 OVER SHORTAGE / balance 起始值。
+1. AVTC 與 RAKEN 都分成 DPS_PP／CTB 兩條入口。RAKEN CTB 直接讀取 CTB 原檔產出 CTB.xlsx 與獨立 ETA.xlsx，不需要先產出 DPS+PP，也不再使用 Supplier site。
+2. AVTC 的 BOM1 用來將 DPS+PP 的成品需求依 USE 展開成子件需求；RAKEN CTB 直接使用輸入 CTB 的 Part No、Demand、ETA、Balance 與日期欄。
+3. AVTC 的 over shortage 用來取得 shortage 起始值；RAKEN CTB 直接使用輸入 CTB 內的 Balance，不讀取 shortage.xlsx。
 4. AVTC open po 可用 Item 或 Part No. 搭配 Supplier Site 或 Trading Vendor 對應料號與 Supplier site，
    並讀取 Quantity Due 或 Qty UnRCV、Need By Date；Supplier 欄位可使用 Supplier 或 Shipping Site Code，
    產出 ETA / PO Remain 列。
-5. RAKEN PO 使用 行标签 與 Quantity Due；Supplier site 由 ERP Price 的 Vendor Site 帶入，Supplier 由 Vendor 帶入。
+5. RAKEN CTB 使用輸入檔的 Vendor Code 與 OPO／Open PO；只有 ETA 且 OPO > 0 的列可新增 ETA，OPO 空白或 0 視為沒有 Open PO。
 6. AVTC CTB 的 D 欄 key 由 C 欄 Part No + E 欄 Code 組成；E 欄 Code 來自 open po 的 Supplier Site。
-7. RAKEN 參考檔不再要求一定要有 CTB sheet；有 CTB sheet 時沿用其版型，A/C/E/F/I 取 CTB sheet 對應欄位，J 固定留白；沒有 CTB sheet 時會新建固定欄位標題版型，A/C/E/I/J 留白，F 取 demand 特别用量。
-8. ETA 會逐筆模擬 Balance，依 Supplier Site 設定的提前天數將 Quantity Due 放到第一個負值期間之前；未個別設定時預設往前 15 個日曆日。AVTC 若整個期間沒有負值，才使用該筆 Need By Date。
-9. Balance row 會寫入 Excel 公式：第一期沿用既有起算邏輯，後續期間為上一期 Balance + 上一期 ETA - 本期 Demand - 本期 other；使用者開啟檔案後修改 ETA / other 數字，後續 Balance 會由 Excel 連動重算。
+7. RAKEN CTB 會保留輸入 CTB 的表頭、列順序與實際日期欄，輸出獨立的 CTB 工作表；不讀取 RAKEN DPS_PP 的 reference、demand、PO 或 shortage 檔案。
+8. RAKEN CTB 會依 Part No 分組 Demand／ETA／Balance；新增不足量按各 Vendor Code 的 OPO 比例分配，再依 Vendor Code 設定的提前天數往前排程。純數字 Vendor Code 不列入選單。
+9. RAKEN CTB 的 Balance 會以輸入值為基準，將新增 ETA 累計量直接寫回數值；AVTC CTB 的 Balance row 才使用 Excel 公式連動重算。
 10. AVTC CTB 會要求檔名含 CTB、且至少有一個 sheet 名稱含 CTB；程式會自動辨識日期期間、類別與 Demand/ETA/Other/Balance 核心結構，不要求固定欄位位置，並沿用輸入 CTB 的表頭、日期欄、列順序與格式。若沒有符合條件的原始 CTB 檔案，會在輸入檢查畫面顯示原因並禁止執行。
 11. CTB 主表的 OVER SHORTAGE 與 Balance 期間欄、輔助頁 over shortage 的 Over Shortage 欄若為負數，會以紅色字體顯示。
 12. AVTC CTB A:M 欄位規則：A 有符合條件的 CTB 模版時保留模版同列內容，沒有模版時資料列空白；H/I 保留欄位但資料列空白；B 由 BOM1 的 Model+USE 組成，找不到來源則空白；D= C+E，ETA row 會寫入公式；E 取 open po 的 Supplier Site；F 有符合條件的 CTB 模版時保留模版同列內容，沒有模版時填入 BOM1 的 vendor / vender 彙總；若 vendor 欄是公式，會使用 Excel 檔內已保存的顯示值；G 有符合條件的 CTB 模版時保留模版同列內容，沒有模版時在 ETA row 填入該 supplier site 的報表 vendor，優先使用 BOM1 vendor，BOM1 找不到、空白或 #N/A 時留空；J 用 SUMIF 從 over shortage 的 OVER SHORTAGE / Over Shortage 欄查回；K 在 ETA row 用 SUMIF 加總 open po Quantity Due，在 Balance row 使用公式 J OVER SHORTAGE - by-day 最後一天的 Balance；L total 會加總該 ETA row 的日期區數量；M 保留 Demand / ETA / other / Balance 等 row type。
@@ -61,7 +61,7 @@ BuyerReports/
   _internal/
   buyer_reports.ini
   AVTC_ctb_eta_days.ini（可選；AVTC CTB ETA 設定，不存在時第一次執行會自動建立）
-  Raken_ctb_eta_days.ini（可選；RAKEN CTB ETA 設定，不存在時第一次執行會自動建立）
+  Raken_ctb_vendor_code_days.ini（可選；RAKEN CTB Vendor Code ETA 設定，不存在時第一次執行會自動建立）
   input/
     AVTC/
       DPS_PP/
@@ -75,9 +75,9 @@ BuyerReports/
   Windows執行檔(exe)使用說明.txt
 
 注意：輸入資料夾名稱是 input，請不要改名。
-注意：AVTC DPS+PP 檔案請放 input/AVTC/DPS_PP；AVTC CTB 原檔請放 input/AVTC/CTB；RAKEN 檔案請放 input/RAKEN。
+注意：AVTC DPS+PP 檔案請放 input/AVTC/DPS_PP；AVTC CTB 原檔請放 input/AVTC/CTB；RAKEN DPS_PP 檔案請放 input/RAKEN/DPS_PP；RAKEN CTB 原檔請放 input/RAKEN/CTB。
 注意：buyer_reports.ini 是 sheet / 欄位偵測關鍵字設定，請和 BuyerReports.exe 放在同一層。
-注意：AVTC_ctb_eta_days.ini 與 Raken_ctb_eta_days.ini 是 CTB ETA Supplier Site 提前天數設定，請和 BuyerReports.exe 放在同一層；若檔案不存在，程式會自動建立。
+注意：RAKEN CTB 使用 Raken_ctb_vendor_code_days.ini 設定 Vendor Code 提前天數，請和 BuyerReports.exe 放在同一層；若檔案不存在，程式會自動建立。
 注意：如果收到的是 zip 壓縮檔，請先完整解壓縮，不要在壓縮檔視窗內直接雙擊 BuyerReports.exe。
 
 三、使用步驟
@@ -89,14 +89,15 @@ BuyerReports/
 3. 可先把來源 Excel 放進對應資料夾，也可以開啟程式後直接拖放。
    - AVTC DPS+PP 檔案放進 input/AVTC/DPS_PP
    - AVTC CTB 原檔放進 input/AVTC/CTB
-   - RAKEN 檔案放進 input/RAKEN
+   - RAKEN DPS_PP 檔案放進 input/RAKEN/DPS_PP
+   - RAKEN CTB 原檔放進 input/RAKEN/CTB
    - DPS 檔名需包含 DPS；PP 檔名需包含 PP
 
 4. 關閉已開啟的輸出檔，避免 Excel 鎖住檔案。
 
 5. 雙擊 BuyerReports.exe。
    若 Windows 顯示 SmartScreen 警告，請確認檔案來源可信後，點「更多資訊」再點「仍要執行」。
-   首頁先選擇 AVTC 或 RAKEN；AVTC 下一頁會顯示兩個按鈕：「整理DPS+PP」與「整理CTB排程」。介面不再提供「全部執行」。
+   首頁先選擇 AVTC 或 RAKEN；下一頁會顯示兩個按鈕：「整理DPS+PP」與「整理CTB排程」。介面不再提供「全部執行」。
    下一頁會列出輸入資料夾與格式檢查結果。可將 Excel 拖到輸入區，程式會同步複製到該流程的 input 子資料夾；也可以按輸入區用檔案選擇器加入。
    若輸入缺少必要檔案、工作表或核心欄位，畫面會列出原因且「確認無誤，開始執行」保持停用；修正檔案後按「重新檢查」。
    檢查通過後按「確認無誤，開始執行」，執行畫面會顯示目前階段、進度條與 log。完成後可按「開啟 output」查看產出。
@@ -107,11 +108,11 @@ BuyerReports/
    - output/AVTC/DPS_PP/DPS+PP.xlsx
    - output/AVTC/CTB/CTB.xlsx
    - output/AVTC/CTB/ETA.xlsx
-   - output/RAKEN/DPS整理後.xlsx
-   - output/RAKEN/PP整理後.xlsx
-   - output/RAKEN/DPS+PP.xlsx
-   - output/RAKEN/CTB.xlsx
-   - output/RAKEN/ETA.xlsx
+   - output/RAKEN/DPS_PP/DPS整理後.xlsx
+   - output/RAKEN/DPS_PP/PP整理後.xlsx
+   - output/RAKEN/DPS_PP/DPS+PP.xlsx
+   - output/RAKEN/CTB/CTB.xlsx
+   - output/RAKEN/CTB/ETA.xlsx
    實際會產出哪些檔案，取決於該客戶資料夾內是否有對應來源檔。
 
 7. 每次執行都會在對應的客戶 output 資料夾產生 log，例如 output/RAKEN/log。
@@ -172,26 +173,24 @@ dps_pp_dps_weeks_ahead 代表 DPS+PP 中 DPS 要保留幾週，會包含目前 b
 dps_pp_late_dps_mode = merge_to_cutoff 代表 DPS 截止日之後的數字併入 DPS 最後一天；drop 代表截止日之後的 DPS 不納入 DPS+PP，由 PP 接續週接手。
 Windows exe 雙擊執行時，RAKEN 的 dps_pp_dps_weeks_ahead 可由啟動畫面選擇 2 / 3 / 4 週，該次執行會以視窗選擇為準，不需修改 buyer_reports.ini。
 
-CTB ETA Supplier site 設定：
-1. AVTC 使用 AVTC_ctb_eta_days.ini，RAKEN 使用 Raken_ctb_eta_days.ini；default_lead_days 是預設提前天數，初始值為 15。
-2. [supplier_site] 是已確認區，所有 Supplier site 都可以在 exe 的 ETA 設定視窗中修改。
-3. [supplier_site_new] 是新偵測區，新 Supplier site 會先以預設值加入；下一次執行時會自動移到已確認區。
-4. [supplier_by_site] 是 Supplier 顯示欄位，會由來源檔偵測帶入；AVTC 來自 open po 的 Supplier / Shipping Site Code，RAKEN 來自 ERP Price 的 Vendor。
-5. [note_by_site] 是備註欄位，預設空白，可直接在文字檔填寫，也可在 ETA 設定視窗雙擊備註欄修改。
-6. RAKEN 的 Supplier site 由 ERP Price 的 Vendor Site 帶入，再用 Part No. 對回 PO 的行标签。
-7. 設定檔內但本次來源 PO 沒有出現的已確認 Supplier site，也會列在設定視窗中，仍可修改。
-8. 設定完成後按「確定並開始執行」，修改會保存到該客戶的 ETA 設定檔，並套用到當次 CTB。
-9. AVTC 與 RAKEN 不共用提前天數；即使 Supplier site 文字相同，也會分別存在各自的 ini。
-10. ETA 設定視窗可用 Supplier site、Supplier、備註篩選；搜尋可輸入繁體中文、簡體中文、英文、數字。新偵測且尚未完成設定的 Supplier site 只會在狀態欄顯示紅底，完成套用後恢復一般底色。
+RAKEN CTB ETA Vendor Code 設定：
+1. RAKEN 使用 Raken_ctb_vendor_code_days.ini；default_lead_days 是預設提前天數，初始值為 15。
+2. [vendor_code] 是已確認區，所有符合英數混合規則的 Vendor Code 都可以在主介面的 ETA 設定頁中修改。
+3. [vendor_code_new] 是新偵測區；同一 Vendor Code 只顯示一次，所有同 Code ETA 列共用設定。
+4. 只有 ETA 且 OPO > 0 的列會建立選單；純數字、空白、OPO 空白或 0 的列不會新增 ETA。
+5. [supplier_by_vendor_code] 是 Supplier 顯示欄位；[note_by_vendor_code] 是備註欄位，預設空白。
+6. RAKEN CTB 的不足量按各 Vendor Code 的 OPO 比例分配，再依提前天數往前排程。
+7. 設定完成後按「確定並開始執行」，修改會保存到設定檔並套用到當次 CTB。
+8. 主介面的 ETA 設定頁可用 Vendor Code、Supplier、備註篩選；可收合欄位標題顯示為「Vender code」。新偵測且尚未完成設定的 Vendor Code 只會在狀態欄顯示紅底，完成套用後恢復一般底色。
 
-輸出檔的標題與料號欄會以文字格式寫入；數量欄與 total 會以數值格式寫入。DPS / PP 的 total 由程式先計算好，不使用 Excel 公式；CTB 主表的 OVER SHORTAGE、PO Remain、total、Demand / PO summary 與 Balance 期間欄會寫入 Excel 公式，方便使用者開檔後手動調整 ETA / other 並連動重算。PP 的 total 只從起始週開始累加，欄名會寫出起算欄，例如 total(WK31起)。DPS+PP 的 total 會加總整份 DPS+PP 期間欄。AVTC CTB 會輸出 CTB、DPS+PP、BOM1、over shortage、open po 五張工作表，方便追溯；RAKEN CTB 只輸出 CTB 工作表。ETA.xlsx 是每個客戶各自的獨立報表，欄位固定為 model、Part No、PO Remain、Vendor 與後續期間欄。AVTC 有符合條件的原始 CTB 模版時會套用其表頭、日期欄、列結構與格式，並保留 A/F/G 同列內容；RAKEN 有 CTB sheet 時會沿用其版型與 A/C/E/F/I，沒有 CTB sheet 時會新建固定欄位標題版型。
+輸出檔的標題與料號欄會以文字格式寫入；數量欄與 total 會以數值格式寫入。DPS / PP 的 total 由程式先計算好，不使用 Excel 公式；AVTC CTB 會輸出 CTB、DPS+PP、BOM1、over shortage、open po 五張工作表，方便追溯；RAKEN CTB 只輸出自包含的 CTB 工作表。ETA.xlsx 是每個客戶各自的獨立報表，欄位固定為 model、Part No、PO Remain、Vendor 與後續期間欄。AVTC 有符合條件的原始 CTB 模版時會套用其表頭、日期欄、列結構與格式；RAKEN CTB 會保留輸入 CTB 的欄位與列順序，並依辨識出的日期期間輸出。
 
 五、常見問題
 
 1. 找不到 DPS、PP 或 CTB 來源檔
-   請確認檔案已放在 input/AVTC 或 input/RAKEN，且 DPS 檔名包含 DPS、PP 檔名包含 PP。
+   請確認檔案已放在對應的 input/AVTC/DPS_PP、input/RAKEN/DPS_PP 或 CTB 子資料夾；DPS 檔名包含 DPS、PP 檔名包含 PP。
    AVTC 若要產 CTB，該客戶資料夾需另外有 BOM1、open po、over shortage 工作表；open po 可使用 Item / Quantity Due / Supplier Site / Supplier，
-   或對應的 Part No. / Qty UnRCV / Trading Vendor / Shipping Site Code 欄位名稱。RAKEN 若要產 CTB，需有檔名不限、但同時含 demand / PO 的 .xlsx 參考檔，以及含 over shortage 的 shortage.xlsx；CTB sheet 可選，建議參考檔也包含 ERP Price，以補 Price / Supplier / Supplier site。
+   或對應的 Part No. / Qty UnRCV / Trading Vendor / Shipping Site Code 欄位名稱。RAKEN CTB 需放入可辨識 Part No、Vendor Code、OPO／Open PO、Demand／ETA／Balance 與日期期間的 CTB 原檔。
    若完全沒有該客戶所需的 CTB 來源，工具只會產出 DPS、PP、DPS+PP，不會嘗試產 CTB；若只有部分 CTB 來源，CTB 會略過並在 log 中顯示原因。
 
 2. Windows 顯示「無法訪問指定設備、路徑或文件」

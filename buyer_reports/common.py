@@ -37,12 +37,12 @@ EXCEL_EPOCH = dt.date(1899, 12, 30)
 CONFIG_FILE_NAME = "buyer_reports.ini"
 CTB_ETA_CONFIG_FILE_NAME = "ctb_eta_days.ini"
 AVTC_CTB_ETA_CONFIG_FILE_NAME = "AVTC_ctb_eta_days.ini"
-RAKEN_CTB_ETA_CONFIG_FILE_NAME = "Raken_ctb_eta_days.ini"
+RAKEN_CTB_ETA_CONFIG_FILE_NAME = "Raken_ctb_vendor_code_days.ini"
 CTB_ETA_CONFIG_SECTION = "ctb_eta"
-CTB_ETA_SITE_SECTION = "supplier_site"
-CTB_ETA_NEW_SITE_SECTION = "supplier_site_new"
-CTB_ETA_SUPPLIER_SECTION = "supplier_by_site"
-CTB_ETA_NOTE_SECTION = "note_by_site"
+CTB_ETA_SITE_SECTION = "vendor_code"
+CTB_ETA_NEW_SITE_SECTION = "vendor_code_new"
+CTB_ETA_SUPPLIER_SECTION = "supplier_by_vendor_code"
+CTB_ETA_NOTE_SECTION = "note_by_vendor_code"
 DEFAULT_CTB_ETA_LEAD_DAYS = 15
 DEFAULT_DPS_SHEET_KEYWORDS = ("DPS",)
 DEFAULT_PP_SHEET_KEYWORDS = ("PP", "Data")
@@ -175,12 +175,12 @@ def _read_ctb_eta_site_section(
         key = _supplier_site_config_key(site)
         if not key:
             had_invalid_value = True
-            warn(f"CTB ETA 設定忽略空白 Supplier site。")
+            warn("CTB ETA 設定忽略空白 Vendor Code。")
             continue
         days = parse_positive_int(
             raw_days,
             default_days,
-            f"CTB ETA Supplier site {site}",
+            f"CTB ETA Vendor Code {site}",
         )
         if str(raw_days).strip() != str(days):
             had_invalid_value = True
@@ -201,7 +201,7 @@ def _read_ctb_eta_text_section(
         key = _supplier_site_config_key(site)
         if not key:
             had_invalid_value = True
-            warn(f"CTB ETA {section} 設定忽略空白 Supplier site。")
+            warn(f"CTB ETA {section} 設定忽略空白 Vendor Code。")
             continue
         values[key] = _supplier_site_config_display(raw_text)
     return values, had_invalid_value
@@ -311,11 +311,11 @@ def _write_ctb_eta_config(
     all_entries = _ctb_eta_all_entries(main_entries, new_entries)
     lines = [
         f"[{CTB_ETA_CONFIG_SECTION}]",
-        "# CTB ETA 預設提前天數；未列出的 Supplier site 使用此值。",
+        "# CTB ETA 預設提前天數；未列出的 Vendor Code 使用此值。",
         f"default_lead_days = {default_days}",
         "",
         f"[{CTB_ETA_SITE_SECTION}]",
-        "# 已確認的 Supplier site。",
+        "# 已確認的 Vendor Code。",
     ]
     lines.extend(
         f"{entry.display} = {entry.days}"
@@ -325,7 +325,7 @@ def _write_ctb_eta_config(
         [
             "",
             divider,
-            "# 本次新偵測的 Supplier site；下一次執行時會自動移到上方。",
+            "# 本次新偵測的 Vendor Code；下一次執行時會自動移到上方。",
             divider,
             f"[{CTB_ETA_NEW_SITE_SECTION}]",
         ]
@@ -428,7 +428,7 @@ def sync_ctb_eta_config(
     config_file_name: str | None = None,
     fallback_file_names: Sequence[str] = (),
 ) -> dict:
-    """Sync detected Supplier Sites while preserving saved ETA lead times."""
+    """Sync detected Vendor Codes while preserving saved ETA lead times."""
     path = root / (config_file_name or CTB_ETA_CONFIG_FILE_NAME)
     source_path = path
     if not source_path.is_file():
