@@ -74,7 +74,7 @@ def _check_dps(folder: Path, config: dict) -> SourceCheck:
                 part_number_headers=config["dps_part_number_headers"],
             )
             valid.append(path)
-        except Exception as exc:  # noqa: BLE001 - checklist should show all bad candidates
+        except (SystemExit, Exception) as exc:  # noqa: BLE001 - parser errors are user-facing checklist results
             errors.append(f"{path.name}：{exc}")
     if not valid:
         return SourceCheck("dps", "DPS 原始檔", "error", "；".join(errors), tuple(candidates))
@@ -104,7 +104,7 @@ def _check_pp(folder: Path, config: dict) -> SourceCheck:
                 part_number_keywords=config["pp_part_number_field_keywords"],
             )
             valid.append(path)
-        except Exception as exc:  # noqa: BLE001 - checklist should show all bad candidates
+        except (SystemExit, Exception) as exc:  # noqa: BLE001 - parser errors are user-facing checklist results
             errors.append(f"{path.name}：{exc}")
     if not valid:
         return SourceCheck("pp", "PP 原始檔", "error", "；".join(errors), tuple(candidates))
