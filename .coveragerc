@@ -1,0 +1,7 @@
+[run]
+source = buyer_reports
+relative_files = True
+
+[report]
+show_missing = True
+skip_empty = True

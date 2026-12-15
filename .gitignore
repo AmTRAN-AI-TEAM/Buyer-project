@@ -20,6 +20,9 @@ __pycache__/
 *.class
 .venv/
 venv/
+.coverage
+.coverage.*
+htmlcov/
 
 # Windows exe 打包產物
 build/
