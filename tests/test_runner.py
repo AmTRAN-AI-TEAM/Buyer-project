@@ -17,6 +17,7 @@ from buyer_reports.runner import (
     candidate_paths,
     find_input_candidates,
     main,
+    run_ctb_report,
     run_reports,
     should_prompt_avtc_mode,
     should_prompt_raken_mode,
@@ -228,6 +229,137 @@ class RunnerWorkflowTests(unittest.TestCase):
         run_dps.assert_not_called()
         run_pp.assert_not_called()
         run_dps_pp.assert_not_called()
+
+    def test_avtc_ctb_runner_routes_input_and_reports_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "input" / "AVTC CTB.xlsx"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            context = RunContext(
+                name="AVTC", input_dir=source.parent, out_dir=root / "output" / "AVTC",
+                dps_mode="first_valid", pp_mode="first_valid", dps_pp_dps_weeks_ahead=5,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=False, dps_trim_trailing_zero_dates=False,
+            )
+            args = _run_args(root)
+            args.avtc_mode = "ctb"
+            args.compare = True
+            progress = _Progress(3)
+            info = {
+                "parts": 1, "demand_rows": 1, "eta_rows": 1, "other_rows": 1,
+                "balance_rows": 1, "periods": 3, "template_sheets": ("CTB",),
+                "skipped_categories": {"Obsolete": 1}, "eta_output": context.out_dir / "ETA.xlsx",
+                "eta_report_rows": 1, "eta_report_periods": 3, "eta_report_sheets": ("CTB",),
+            }
+
+            def generate(**kwargs):
+                kwargs["eta_progress_callback"]()
+                return info
+
+            with (
+                patch("buyer_reports.runner.find_optional_ctb_template_workbook", return_value=source) as find_template,
+                patch("buyer_reports.runner.generate_avtc_ctb_from_template", side_effect=generate) as generate_ctb,
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.warn") as warn,
+            ):
+                result = run_ctb_report(args, context, progress)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], context.out_dir / "CTB.xlsx")
+        self.assertEqual(result["eta_output"], info["eta_output"])
+        find_template.assert_called_once_with(context.input_dir)
+        generate_ctb.assert_called_once()
+        self.assertEqual(generate_ctb.call_args.kwargs["template_path"], source)
+        self.assertEqual(len(progress.steps), 3)
+        warn.assert_called_once()  # --compare is reported as unsupported for CTB
+
+    def test_raken_ctb_runner_routes_direct_workflow_with_vendor_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "input" / "RAKEN CTB.xlsx"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            context = RunContext(
+                name="RAKEN", input_dir=source.parent, out_dir=root / "output" / "RAKEN",
+                dps_mode="merge_all", pp_mode="first_valid", dps_pp_dps_weeks_ahead=2,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=True, dps_trim_trailing_zero_dates=True,
+            )
+            args = _run_args(root, raken_mode="ctb")
+            progress = _Progress(3)
+            lead_days = {"CNV100": 14}
+            info = {
+                "source": source, "groups": 1, "demand_rows": 1, "eta_rows": 1,
+                "balance_rows": 1, "periods": 3, "generated_eta_rows": 1,
+                "vendor_codes": ("CNV100",), "warnings": ("synthetic warning",),
+            }
+
+            def generate(*_args, **kwargs):
+                kwargs["eta_progress_callback"]()
+                return info
+
+            with (
+                patch("buyer_reports.runner.find_raken_ctb_workbook", return_value=source) as find_input,
+                patch("buyer_reports.runner._ctb_eta_settings_for_context", return_value={
+                    "lead_days_by_supplier_site": lead_days,
+                    "default_lead_days": 7,
+                }) as get_settings,
+                patch("buyer_reports.runner.generate_direct_raken_ctb", side_effect=generate) as generate_ctb,
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.warn") as warn,
+            ):
+                result = run_ctb_report(args, context, progress)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], context.out_dir / "CTB.xlsx")
+        self.assertEqual(result["eta_output"], context.out_dir / "ETA.xlsx")
+        find_input.assert_called_once_with(context.input_dir)
+        get_settings.assert_called_once_with(args, context)
+        self.assertEqual(generate_ctb.call_args.args[0], source)
+        self.assertEqual(generate_ctb.call_args.kwargs["lead_days_by_vendor_code"], lead_days)
+        self.assertEqual(generate_ctb.call_args.kwargs["default_lead_days"], 7)
+        self.assertEqual(len(progress.steps), 3)
+        warn.assert_called_once()  # generator warning is surfaced to the run summary
+
+    def test_direct_ctb_runner_failures_report_stale_output_state(self) -> None:
+        cases = (
+            ("AVTC", "avtc_mode", "ctb", "find_optional_ctb_template_workbook", None, True),
+            ("RAKEN", "raken_mode", "ctb", "find_raken_ctb_workbook", SystemExit("bad RAKEN CTB"), False),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name, mode_attr, mode_value, finder, finder_result, create_stale in cases:
+                with self.subTest(customer=name):
+                    output_dir = root / "output" / name
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    output = output_dir / "CTB.xlsx"
+                    if create_stale:
+                        output.touch()
+                    context = RunContext(
+                        name=name, input_dir=root / "input" / name / "CTB", out_dir=output_dir,
+                        dps_mode="first_valid", pp_mode="first_valid", dps_pp_dps_weeks_ahead=2,
+                        dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                        dps_drop_zero_total_rows=False, dps_trim_trailing_zero_dates=False,
+                    )
+                    args = _run_args(root)
+                    setattr(args, mode_attr, mode_value)
+                    progress = _Progress(3)
+                    finder_patch = (
+                        patch(f"buyer_reports.runner.{finder}", return_value=finder_result)
+                        if finder_result is None
+                        else patch(f"buyer_reports.runner.{finder}", side_effect=finder_result)
+                    )
+                    with (
+                        finder_patch,
+                        patch("buyer_reports.runner._ctb_eta_settings_for_context", return_value={}),
+                        patch("buyer_reports.runner.warn"),
+                    ):
+                        result = run_ctb_report(args, context, progress)
+
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["stale_output"], create_stale)
+                    self.assertEqual(len(progress.steps), 3)
 
     def test_failed_dps_pp_gates_ctb_to_avoid_using_a_stale_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
