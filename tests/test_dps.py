@@ -11,6 +11,8 @@ from buyer_reports.dps import (
     build_dps_rows,
     combine_dps_data,
     find_dps_header,
+    generate_dps,
+    generate_merged_dps,
     read_dps_data,
     trim_trailing_zero_dates,
 )
@@ -139,6 +141,43 @@ class DpsCombinationTests(unittest.TestCase):
         self.assertEqual(kept, dates[:1])
         self.assertEqual(trimmed, dates[1:])
         self.assertEqual(trim_trailing_zero_dates(dates, []), (dates, []))
+
+    def test_generate_dps_writes_typed_workbook_and_trims_empty_tail_dates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "DPS-sample.xlsx"
+            output = root / "output" / "DPS.xlsx"
+            _write_dps(source, [(1, "WO-1", "00123", 2, 3)])
+
+            info = generate_dps(source, output, trim_trailing_zero_date_columns=True)
+            from openpyxl import load_workbook
+
+            workbook = load_workbook(output, data_only=True)
+            worksheet = workbook["DPS整理後"]
+            values = (worksheet["A2"].value, worksheet["B2"].value, worksheet["C2"].value)
+            total_col = worksheet.max_column
+            workbook.close()
+
+        self.assertEqual(info["grand_total"], 5)
+        self.assertEqual(info["trimmed_trailing_zero_dates"], [dt.date(2026, 6, 8)])
+        self.assertEqual(values, ("00123", 5, 5))
+        self.assertEqual(total_col, 3)
+
+    def test_generate_merged_dps_skips_bad_files_and_fails_when_every_source_is_bad(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            good = root / "good-DPS.xlsx"
+            bad = root / "bad-DPS.xlsx"
+            output = root / "merged.xlsx"
+            _write_dps(good, [(1, "WO-1", "P-1", 3, 4)])
+            bad.write_text("not an xlsx workbook", encoding="utf-8")
+
+            merged = generate_merged_dps([bad, good], output)
+            self.assertEqual(merged["sources"], [good])
+            self.assertEqual(merged["skipped"][0][0], bad)
+            self.assertEqual(merged["grand_total"], 7)
+            with self.assertRaisesRegex(SystemExit, "所有 DPS 來源檔都無法產出"):
+                generate_merged_dps([bad], root / "none.xlsx")
 
 
 if __name__ == "__main__":

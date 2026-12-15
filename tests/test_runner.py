@@ -1,17 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from buyer_reports.runner import (
     _error_message,
+    _matches_query,
+    _ctb_eta_column_label,
+    build_run_contexts,
     build_parser,
     candidate_paths,
     find_input_candidates,
+    main,
     run_reports,
+    should_prompt_avtc_mode,
+    should_prompt_raken_mode,
 )
 from buyer_reports.runner_components.models import RunContext
 
@@ -35,6 +43,15 @@ def _run_args(root: Path, *, raken_mode: str = "dps-pp") -> argparse.Namespace:
     return argparse.Namespace(
         input_dir=root / "input",
         out_dir=root / "output",
+        dps=None,
+        pp=None,
+        dps_tail_cutoff="auto",
+        include_star_parts=False,
+        compare=False,
+        pp_start_week="auto",
+        pp_plan="Production Input",
+        pp_base_year=None,
+        pp_report_date=None,
         customers=[{
             "name": "RAKEN",
             "dps_mode": "merge_all",
@@ -57,6 +74,7 @@ def _run_args(root: Path, *, raken_mode: str = "dps-pp") -> argparse.Namespace:
         dps_part_number_headers=("AVTC P/N",),
         pp_part_number_field_keywords=("Part Number",),
         context_warnings=[],
+        quiet=False,
     )
 
 
@@ -85,6 +103,93 @@ class RunnerInputTests(unittest.TestCase):
     def test_error_message_formats_system_exit_and_regular_exceptions(self) -> None:
         self.assertEqual(_error_message(SystemExit("bad workbook")), "bad workbook")
         self.assertEqual(_error_message(ValueError("bad value")), "bad value")
+
+    def test_context_builder_selects_nested_customer_mode_and_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.customers[0]["name"] = "RAKEN"
+            args.customer_scope = "raken"
+            args.raken_mode = "ctb"
+            target = args.input_dir / "RAKEN" / "CTB"
+            target.mkdir(parents=True)
+            (target / "CTB-source.xlsx").touch()
+
+            contexts = build_run_contexts(args)
+
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(contexts[0].input_dir, root / "input" / "RAKEN" / "CTB")
+        self.assertEqual(contexts[0].out_dir, root / "output" / "RAKEN" / "CTB")
+        self.assertEqual(contexts[0].name, "RAKEN")
+        self.assertFalse(contexts[0].legacy)
+
+    def test_context_builder_keeps_legacy_explicit_paths_and_root_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps = root / "chosen.xlsx"
+            explicit = build_run_contexts(args)
+            args.dps = None
+            (args.input_dir / "old-DPS.xlsx").touch()
+            legacy = build_run_contexts(args)
+
+        self.assertTrue(explicit[0].legacy)
+        self.assertEqual(explicit[0].input_dir, root / "input")
+        self.assertTrue(legacy[0].legacy)
+        self.assertTrue(any("舊版 input 根目錄流程" in warning for warning in args.context_warnings))
+
+    def test_context_builder_warns_about_root_files_and_skips_unselected_scopes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.customers = [args.customers[0], {**args.customers[0], "name": "AVTC"}]
+            args.customer_scope = "avtc"
+            args.avtc_mode = "dps-pp"
+            (args.input_dir / "RAKEN" / "DPS_PP" / "demand.xlsx").parent.mkdir(parents=True)
+            (args.input_dir / "RAKEN" / "DPS_PP" / "demand.xlsx").touch()
+            avtc_folder = args.input_dir / "AVTC"
+            (avtc_folder / "DPS_PP").mkdir(parents=True)
+            (avtc_folder / "DPS_PP" / "demand.xlsx").touch()
+            (avtc_folder / "misplaced.xlsx").touch()
+            (args.input_dir / "legacy.xlsx").touch()
+
+            contexts = build_run_contexts(args)
+
+        self.assertEqual([context.name for context in contexts], ["AVTC"])
+        self.assertEqual(contexts[0].input_dir, root / "input" / "AVTC" / "DPS_PP")
+        self.assertTrue(any("AVTC/input 根目錄" in warning for warning in args.context_warnings))
+        self.assertTrue(any("input 根目錄下的 Excel 將不處理" in warning for warning in args.context_warnings))
+
+    def test_context_builder_returns_empty_when_no_workbooks_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = _run_args(Path(temp_dir))
+            contexts = build_run_contexts(args)
+
+        self.assertEqual(contexts, [])
+
+    def test_prompt_and_search_helpers_cover_mode_conditions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            args = _run_args(Path(temp_dir))
+            args.avtc_mode = None
+            args.raken_mode = None
+            (args.input_dir / "AVTC" / "CTB").mkdir(parents=True)
+            (args.input_dir / "AVTC" / "CTB" / "file.xlsx").touch()
+            (args.input_dir / "RAKEN" / "DPS_PP").mkdir(parents=True)
+            (args.input_dir / "RAKEN" / "DPS_PP" / "file.xlsx").touch()
+
+            self.assertTrue(should_prompt_avtc_mode(args))
+            self.assertTrue(should_prompt_raken_mode(args))
+            args.quiet = True
+            self.assertFalse(should_prompt_avtc_mode(args))
+            args.quiet = False
+            args.customer_scope = "avtc"
+            self.assertFalse(should_prompt_raken_mode(args))
+
+        self.assertTrue(_matches_query("Vendor ABC 12", "vendor"))
+        self.assertTrue(_matches_query("Vendor ABC 12", "vendor**12"))
+        self.assertFalse(_matches_query("Vendor ABC 12", "vendor**13"))
+        self.assertEqual(_ctb_eta_column_label("RAKEN", "Vendor Code"), "Vender code")
+        self.assertEqual(_ctb_eta_column_label("AVTC", "Vendor Code"), "Vendor Code")
 
 
 class RunnerWorkflowTests(unittest.TestCase):
@@ -162,6 +267,372 @@ class RunnerWorkflowTests(unittest.TestCase):
 
         self.assertFalse(success)
         run_ctb.assert_not_called()
+
+    def test_no_inputs_returns_failure_and_all_skipped_tasks_return_success(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.sheet_config_loaded = False
+            with (
+                patch("buyer_reports.runner.setup_run_log", return_value=()),
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.warn"),
+            ):
+                self.assertFalse(run_reports(args))
+
+                context = RunContext(
+                    name="RAKEN",
+                    input_dir=root / "input" / "RAKEN" / "DPS_PP",
+                    out_dir=root / "output" / "RAKEN" / "DPS_PP",
+                    dps_mode="merge_all",
+                    pp_mode="first_valid",
+                    dps_pp_dps_weeks_ahead=2,
+                    dps_pp_dps_weeks_source="test",
+                    dps_pp_late_dps_mode="drop",
+                    dps_drop_zero_total_rows=True,
+                    dps_trim_trailing_zero_dates=True,
+                )
+                args.skip_dps = args.skip_pp = args.skip_dps_pp = args.skip_ctb = True
+                with (
+                    patch("buyer_reports.runner.build_run_contexts", return_value=[context]),
+                    patch("buyer_reports.runner.prepare_ctb_eta_settings"),
+                    patch("buyer_reports.runner.Progress", side_effect=lambda total: _Progress(total)),
+                ):
+                    self.assertTrue(run_reports(args))
+
+    def test_startup_cancelled_stops_before_report_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            context = RunContext(
+                name="RAKEN",
+                input_dir=root / "input" / "RAKEN" / "DPS_PP",
+                out_dir=root / "output" / "RAKEN" / "DPS_PP",
+                dps_mode="merge_all",
+                pp_mode="first_valid",
+                dps_pp_dps_weeks_ahead=2,
+                dps_pp_dps_weeks_source="test",
+                dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=True,
+                dps_trim_trailing_zero_dates=True,
+            )
+            args = _run_args(root)
+            with (
+                patch("buyer_reports.runner.build_run_contexts", return_value=[context]),
+                patch("buyer_reports.runner.setup_run_log", return_value=()),
+                patch("buyer_reports.runner.prepare_ctb_eta_settings", side_effect=lambda a, _c: setattr(a, "startup_cancelled", True)),
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.run_dps_report") as run_dps,
+            ):
+                self.assertTrue(run_reports(args))
+
+        run_dps.assert_not_called()
+
+    def test_full_dps_pp_workflow_runs_enabled_tasks_and_passes_cutoff_to_ctb(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            context = RunContext(
+                name="AVTC", input_dir=root / "input" / "AVTC" / "DPS_PP",
+                out_dir=root / "output" / "AVTC" / "DPS_PP", dps_mode="first_valid",
+                pp_mode="first_valid", dps_pp_dps_weeks_ahead=5, dps_pp_dps_weeks_source="test",
+                dps_pp_late_dps_mode="merge_to_cutoff", dps_drop_zero_total_rows=False,
+                dps_trim_trailing_zero_dates=False,
+            )
+            args = _run_args(root)
+            args.customers[0]["name"] = "AVTC"
+            args.avtc_mode = "dps-pp"
+            cutoff = dt.date(2026, 6, 12)
+            dps_result = {"customer": "AVTC", "kind": "DPS", "ok": True, "output": root / "DPS.xlsx"}
+            pp_result = {"customer": "AVTC", "kind": "PP", "ok": True, "output": root / "PP.xlsx"}
+            dps_pp_result = {"customer": "AVTC", "kind": "DPS+PP", "ok": True, "output": root / "DPS+PP.xlsx", "dps_cutoff_end": cutoff}
+            ctb_result = {"customer": "AVTC", "kind": "CTB", "ok": True, "output": root / "CTB.xlsx"}
+            with (
+                patch("buyer_reports.runner.build_run_contexts", return_value=[context]),
+                patch("buyer_reports.runner.setup_run_log", return_value=()),
+                patch("buyer_reports.runner.prepare_ctb_eta_settings"),
+                patch("buyer_reports.runner._ctb_task_enabled_for_context", return_value=True),
+                patch("buyer_reports.runner.Progress", side_effect=lambda total: _Progress(total)),
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.run_dps_report", return_value=dps_result) as run_dps,
+                patch("buyer_reports.runner.run_pp_report", return_value=pp_result) as run_pp,
+                patch("buyer_reports.runner.run_dps_pp_report", return_value=dps_pp_result) as run_dps_pp,
+                patch("buyer_reports.runner.run_ctb_report", return_value=ctb_result) as run_ctb,
+            ):
+                success = run_reports(args)
+
+        self.assertTrue(success)
+        run_dps.assert_called_once()
+        run_pp.assert_called_once()
+        run_dps_pp.assert_called_once()
+        self.assertEqual(run_ctb.call_args.kwargs["dps_cutoff_end"], cutoff)
+
+    def test_single_dps_runner_reports_success_and_uses_compare_when_requested(self) -> None:
+        from buyer_reports.runner import run_dps_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps_sheet_keywords = ("DPS",)
+            args.dps_part_number_headers = ("AVTC P/N",)
+            args.compare = True
+            source = root / "input" / "DPS.xlsx"
+            source.parent.mkdir(parents=True)
+            source.touch()
+            context = RunContext(
+                name="AVTC", input_dir=source.parent, out_dir=root / "output",
+                dps_mode="first_valid", pp_mode="first_valid", dps_pp_dps_weeks_ahead=5,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=False, dps_trim_trailing_zero_dates=False,
+            )
+            with (
+                patch("buyer_reports.runner.candidate_paths", return_value=[source]),
+                patch("buyer_reports.runner.resolve_dps_tail_cutoff", return_value=None),
+                patch("buyer_reports.runner.generate_dps", return_value={}) as generate,
+                patch("buyer_reports.runner.log_single_dps_info"),
+                patch("buyer_reports.runner.compare") as compare,
+            ):
+                result = run_dps_report(args, context, _Progress(2))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], source)
+        generate.assert_called_once()
+        compare.assert_called_once()
+
+    def test_merged_dps_runner_skips_compare_but_reports_success(self) -> None:
+        from buyer_reports.runner import run_dps_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps_sheet_keywords = ("DPS",)
+            args.dps_part_number_headers = ("AVTC P/N",)
+            args.compare = True
+            source = root / "DPS.xlsx"
+            source.touch()
+            context = RunContext(
+                name="RAKEN", input_dir=root, out_dir=root / "output",
+                dps_mode="merge_all", pp_mode="first_valid", dps_pp_dps_weeks_ahead=2,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=True, dps_trim_trailing_zero_dates=True,
+            )
+            with (
+                patch("buyer_reports.runner.candidate_paths", return_value=[source]),
+                patch("buyer_reports.runner.resolve_dps_tail_cutoff_for_paths", return_value=None),
+                patch("buyer_reports.runner.generate_merged_dps", return_value={}) as generate,
+                patch("buyer_reports.runner.log_merged_dps_info"),
+                patch("buyer_reports.runner.warn") as warn,
+            ):
+                result = run_dps_report(args, context, _Progress(2))
+
+        self.assertTrue(result["ok"])
+        generate.assert_called_once()
+        warn.assert_called_once()
+
+    def test_report_runners_return_actionable_failure_and_stale_output_flag(self) -> None:
+        from buyer_reports.runner import run_dps_report, run_pp_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps_sheet_keywords = ("DPS",)
+            args.dps_part_number_headers = ("AVTC P/N",)
+            args.pp_sheet_keywords = ("PP",)
+            args.pp_part_number_field_keywords = ("Part Number",)
+            context = RunContext(
+                name="", input_dir=root / "missing", out_dir=root / "output",
+                dps_mode="first_valid", pp_mode="merge_all", dps_pp_dps_weeks_ahead=5,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=False, dps_trim_trailing_zero_dates=False,
+            )
+            context.out_dir.mkdir(parents=True)
+            dps_out = context.out_dir / "DPS整理後.xlsx"
+            dps_out.touch()
+            with (
+                patch("buyer_reports.runner.candidate_paths", side_effect=SystemExit("missing input")),
+                patch("buyer_reports.runner.warn"),
+            ):
+                dps_result = run_dps_report(args, context, _Progress(2))
+                pp_result = run_pp_report(args, context, _Progress(2))
+
+        self.assertFalse(dps_result["ok"])
+        self.assertEqual(dps_result["error"], "missing input")
+        self.assertTrue(dps_result["stale_output"])
+        self.assertFalse(pp_result["ok"])
+        self.assertEqual(pp_result["error"], "missing input")
+
+    def test_pp_runner_handles_flat_workbook_summary_and_compare(self) -> None:
+        from buyer_reports.runner import run_pp_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.pp_sheet_keywords = ("PP",)
+            args.pp_part_number_field_keywords = ("Part Number",)
+            args.compare = True
+            source = root / "PP.xlsx"
+            source.touch()
+            context = RunContext(
+                name="AVTC", input_dir=root, out_dir=root / "output",
+                dps_mode="first_valid", pp_mode="first_valid", dps_pp_dps_weeks_ahead=5,
+                dps_pp_dps_weeks_source="test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=False, dps_trim_trailing_zero_dates=False,
+            )
+            info = {
+                "source": source, "layout_sheet": "PP Data", "source_format": "flat",
+                "cache_source_sheet": "PP Data", "records": 1, "part_number_field": "Part Number",
+                "base_on_model_rows": 0, "base_on_model_duplicate_display_rows": 0,
+                "report_date": None, "base_year": "26", "start_week": 27, "layout_found": True,
+                "historical_cache_periods": [], "total_start_label": "WK27", "total_periods": ["WK27"],
+                "hidden_source_periods": [], "plan_filter_applied": False, "plan_rows": 1,
+                "plan": "Production Input", "periods": ["WK27"], "rows": 1,
+                "dropped_zero": 0, "grand_total": 5, "refreshed_date": None,
+                "refreshed_by": "", "cache_part": "無（非樞紐表）", "pivot_table": "",
+            }
+            with (
+                patch("buyer_reports.runner.candidate_paths", return_value=[source]),
+                patch("buyer_reports.runner.generate_pp", return_value=info),
+                patch("buyer_reports.runner.log"),
+                patch("buyer_reports.runner.compare") as compare,
+            ):
+                result = run_pp_report(args, context, _Progress(2))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["kind"], "PP")
+        compare.assert_called_once()
+
+    def test_dps_pp_runner_passes_selected_settings_and_returns_cutoff(self) -> None:
+        from buyer_reports.runner import run_dps_pp_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps_pp_current_week = "auto"
+            args.dps_sheet_keywords = ("DPS",)
+            args.dps_part_number_headers = ("AVTC P/N",)
+            args.pp_sheet_keywords = ("PP",)
+            args.pp_part_number_field_keywords = ("Part Number",)
+            dps = root / "DPS.xlsx"
+            pp = root / "PP.xlsx"
+            dps.touch()
+            pp.touch()
+            cutoff_end = dt.date(2026, 6, 19)
+            info = {
+                "dps_sources": [dps], "dps_source_details": [], "skipped_dps": [],
+                "dps_dropped_zero_rows": [], "dps_trimmed_trailing_zero_dates": [],
+                "pp_source": pp, "pp_sheet": "PP Data", "pp_part_number_field": "Part Number",
+                "pp_base_on_model_rows": 0, "pp_source_format": "flat", "pp_records": 2,
+                "pp_plan_rows": 2, "current_week_auto": True,
+                "current_week_base_date": dt.date(2026, 6, 13), "current_date": dt.date(2026, 6, 12),
+                "current_week_range": (dt.date(2026, 6, 13), dt.date(2026, 6, 19)),
+                "current_week_year": 2026, "current_week": 24, "dps_cutoff_week": 25,
+                "dps_cutoff_range": (dt.date(2026, 6, 13), cutoff_end), "pp_start_week": 26,
+                "pp_periods": ["WK26"], "dps_late_total": 0, "dps_late_mode": "drop",
+                "bom_found": False, "bom_count": 0, "rows": 1, "dps_dates": 2, "grand_total": 9,
+            }
+            context = RunContext(
+                name="RAKEN", input_dir=root, out_dir=root / "output", dps_mode="merge_all",
+                pp_mode="first_valid", dps_pp_dps_weeks_ahead=3,
+                dps_pp_dps_weeks_source="configured for test", dps_pp_late_dps_mode="drop",
+                dps_drop_zero_total_rows=True, dps_trim_trailing_zero_dates=True,
+            )
+            with (
+                patch("buyer_reports.runner.candidate_paths", side_effect=[[dps], [pp]]),
+                patch("buyer_reports.runner.generate_dps_pp", return_value=info) as generate,
+                patch("buyer_reports.runner.log"),
+            ):
+                result = run_dps_pp_report(args, context, _Progress(2))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["dps_cutoff_end"], cutoff_end)
+        self.assertEqual(generate.call_args.kwargs["dps_weeks_ahead"], 3)
+        self.assertEqual(generate.call_args.kwargs["late_dps_mode"], "drop")
+
+    def test_dps_pp_runner_rejects_invalid_current_week_before_generation(self) -> None:
+        from buyer_reports.runner import run_dps_pp_report
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            args = _run_args(root)
+            args.dps_pp_current_week = "next week"
+            context = RunContext(
+                name="AVTC", input_dir=root, out_dir=root / "output", dps_mode="first_valid",
+                pp_mode="first_valid", dps_pp_dps_weeks_ahead=5, dps_pp_dps_weeks_source="test",
+                dps_pp_late_dps_mode="merge_to_cutoff", dps_drop_zero_total_rows=False,
+                dps_trim_trailing_zero_dates=False,
+            )
+            with (
+                patch("buyer_reports.runner.candidate_paths", return_value=[root / "input.xlsx"]),
+                patch("buyer_reports.runner.generate_dps_pp") as generate,
+                patch("buyer_reports.runner.warn"),
+            ):
+                result = run_dps_pp_report(args, context)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("invalid literal", result["error"])
+        generate.assert_not_called()
+
+
+class RunnerMainTests(unittest.TestCase):
+    @staticmethod
+    def _sheet_config(root: Path) -> dict:
+        return {
+            "path": root / "buyer_reports.ini",
+            "loaded": False,
+            "dps_sheet_keywords": ("DPS",),
+            "pp_sheet_keywords": ("PP", "Data"),
+            "dps_part_number_headers": ("AVTC P/N",),
+            "pp_part_number_field_keywords": ("Part Number",),
+            "customers": [{
+                "name": "AVTC", "dps_mode": "first_valid", "pp_mode": "first_valid",
+                "dps_pp_dps_weeks_ahead": 5, "dps_pp_late_dps_mode": "merge_to_cutoff",
+                "dps_drop_zero_total_rows": False, "dps_trim_trailing_zero_dates": False,
+            }],
+        }
+
+    def test_main_defaults_modes_and_returns_report_success(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with (
+                patch("buyer_reports.runner.project_root", return_value=root),
+                patch("buyer_reports.runner.prevent_temp_execution"),
+                patch("buyer_reports.runner.load_sheet_detection_config", return_value=self._sheet_config(root)),
+                patch("buyer_reports.runner.run_reports", return_value=True) as run,
+                patch("buyer_reports.runner.close_run_log"),
+                patch("buyer_reports.runner.pause_for_windows_exe"),
+            ):
+                code = main(["--quiet", "--no-pause"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.args[0].avtc_mode, "dps-pp")
+        self.assertEqual(run.call_args.args[0].raken_mode, "dps-pp")
+
+    def test_main_maps_interrupt_and_unexpected_exceptions_to_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with ExitStack() as stack:
+                stack.enter_context(patch("buyer_reports.runner.project_root", return_value=root))
+                stack.enter_context(patch("buyer_reports.runner.prevent_temp_execution"))
+                stack.enter_context(patch("buyer_reports.runner.load_sheet_detection_config", return_value=self._sheet_config(root)))
+                stack.enter_context(patch("buyer_reports.runner.close_run_log"))
+                stack.enter_context(patch("buyer_reports.runner.pause_for_windows_exe"))
+                stack.enter_context(patch("buyer_reports.runner.run_reports", side_effect=KeyboardInterrupt))
+                warn = stack.enter_context(patch("buyer_reports.runner.warn"))
+                interrupted = main(["--quiet", "--no-pause"])
+            with ExitStack() as stack:
+                stack.enter_context(patch("buyer_reports.runner.project_root", return_value=root))
+                stack.enter_context(patch("buyer_reports.runner.prevent_temp_execution"))
+                stack.enter_context(patch("buyer_reports.runner.load_sheet_detection_config", return_value=self._sheet_config(root)))
+                stack.enter_context(patch("buyer_reports.runner.close_run_log"))
+                stack.enter_context(patch("buyer_reports.runner.pause_for_windows_exe"))
+                stack.enter_context(patch("buyer_reports.runner.run_reports", side_effect=RuntimeError("broken run")))
+                warn_error = stack.enter_context(patch("buyer_reports.runner.warn"))
+                trace = stack.enter_context(patch("buyer_reports.runner.write_traceback"))
+                failed = main(["--quiet", "--no-pause"])
+
+        self.assertEqual(interrupted, 130)
+        warn.assert_called_once()
+        self.assertEqual(failed, 1)
+        warn_error.assert_called_once()
+        trace.assert_called_once()
 
 
 if __name__ == "__main__":

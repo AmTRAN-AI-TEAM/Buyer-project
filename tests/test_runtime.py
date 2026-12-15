@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from buyer_reports import runtime
 
@@ -53,6 +54,52 @@ class RuntimeTests(unittest.TestCase):
 
             self.assertTrue(runtime.path_is_under(child, parent))
             self.assertFalse(runtime.path_is_under(outside, parent))
+
+    def test_callbacks_are_isolated_from_runtime_and_quiet_logs_still_reach_gui(self) -> None:
+        messages = []
+        runtime.set_runtime_callbacks(
+            log_callback=lambda message: messages.append(message),
+            progress_callback=lambda *_args: (_ for _ in ()).throw(RuntimeError("closed window")),
+        )
+        runtime.set_log_quiet(True)
+        runtime.log("hidden from console")
+        with runtime.Progress(1) as progress:
+            progress.step("advance")
+
+        self.assertEqual(messages, ["hidden from console"])
+        self.assertEqual(progress.current, 1)
+
+    def test_progress_bar_is_used_only_for_interactive_terminal(self) -> None:
+        bar = Mock()
+        with (
+            patch.object(runtime.sys, "stdout", type("Tty", (), {"isatty": lambda _self: True})()),
+            patch.object(runtime, "tqdm", return_value=bar) as tqdm,
+        ):
+            with runtime.Progress(2) as progress:
+                progress.step("read")
+
+        tqdm.assert_called_once()
+        bar.set_description_str.assert_called_once_with("read")
+        bar.update.assert_called_once_with(1)
+        bar.close.assert_called_once()
+
+    def test_frozen_resource_paths_and_temporary_execution_guard(self) -> None:
+        with (
+            patch.object(runtime.sys, "frozen", True, create=True),
+            patch.object(runtime.sys, "executable", "/tmp/package/BuyerReports.exe"),
+            patch.object(runtime.sys, "_MEIPASS", "/tmp/package/_internal", create=True),
+            patch.object(runtime.sys, "platform", "win32"),
+            patch("buyer_reports.runtime.tempfile.gettempdir", return_value="/tmp"),
+            patch.dict("os.environ", {"TEMP": "/other-temp", "TMP": ""}),
+            patch("buyer_reports.runtime.show_windows_error") as show_error,
+        ):
+            self.assertEqual(runtime.project_root(), Path("/tmp/package"))
+            self.assertEqual(runtime.resource_root(), Path("/tmp/package/_internal"))
+            self.assertTrue(runtime.running_from_windows_temp())
+            with self.assertRaisesRegex(SystemExit, "請先右鍵 release.zip"):
+                runtime.prevent_temp_execution()
+
+        show_error.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -10,7 +10,9 @@ from openpyxl import Workbook
 
 from buyer_reports.report_logging import (
     log_dropped_zero_dps_rows,
+    log_merged_dps_info,
     log_path_label,
+    log_single_dps_info,
     log_trimmed_trailing_zero_dates,
     resolve_dps_tail_cutoff,
     resolve_dps_tail_cutoff_for_paths,
@@ -72,6 +74,35 @@ class ReportLoggingTests(unittest.TestCase):
         self.assertTrue(any("已略過 0 數量 DPS 列：21 列" in message for message in messages))
         self.assertTrue(any("其餘 1 列省略" in message for message in messages))
         self.assertTrue(any("2026-06-01 ~ 2026-06-15" in message for message in messages))
+
+    def test_report_summaries_log_cutoffs_exclusions_and_skipped_sources(self) -> None:
+        source = Path("DPS.xlsx")
+        output = Path("out/DPS.xlsx")
+        detail = {
+            "source": source, "source_sheet": "DPS Data", "part_number_header": "AVTC P/N",
+            "header_row": 3, "date_columns": 4, "dates": 2,
+            "date_range": (dt.date(2026, 6, 1), dt.date(2026, 6, 8)),
+            "tail_cutoff": dt.date(2026, 6, 8), "rows": 1, "out_columns": 1,
+            "grand_total": 12, "excluded": {"P-2*": 4}, "text_cells": 1,
+            "dropped_zero_rows": [], "trimmed_trailing_zero_dates": [],
+        }
+        merged = {
+            "sources": [source], "source_details": [detail], "skipped": [(Path("bad.xlsx"), "invalid")],
+            "date_columns": 4, "dates": 2,
+            "date_range": (dt.date(2026, 6, 1), dt.date(2026, 6, 8)),
+            "tail_cutoff": None, "rows": 1, "out_columns": 2, "grand_total": 12,
+            "excluded": {"P-2*": 4}, "text_cells": 1,
+            "dropped_zero_rows": [], "trimmed_trailing_zero_dates": [],
+        }
+        with patch("buyer_reports.report_logging.log") as log:
+            log_single_dps_info(detail, output, "AVTC DPS")
+            log_merged_dps_info(merged, output, "RAKEN DPS")
+
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertTrue(any("末欄彙總桶" in message for message in messages))
+        self.assertTrue(any("已排除 * 料號" in message for message in messages))
+        self.assertTrue(any("bad.xlsx：invalid" in message for message in messages))
+        self.assertTrue(any("未使用，每個日期各自成欄" in message for message in messages))
 
 
 if __name__ == "__main__":

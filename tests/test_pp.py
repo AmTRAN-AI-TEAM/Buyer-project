@@ -11,6 +11,7 @@ from openpyxl import Workbook
 from buyer_reports.pp import (
     _read_pivot_pp_data,
     build_pp_periods,
+    generate_pp,
     index_cache_periods,
     parse_cache_week,
     read_pp_data,
@@ -61,6 +62,36 @@ class PpReaderTests(unittest.TestCase):
 
             with self.assertRaisesRegex(SystemExit, "無法以非樞紐 PP 工作表讀取"):
                 read_pp_data(source, report_date=dt.date(2026, 7, 1))
+
+    def test_generate_pp_writes_filtered_period_totals_and_template_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "PP-20260701.xlsx"
+            output = root / "output" / "PP.xlsx"
+            _write_flat_pp(source)
+
+            result = generate_pp(
+                source,
+                output,
+                start_week=27,
+                base_year="26",
+                report_date=dt.date(2026, 7, 1),
+            )
+            from openpyxl import load_workbook
+
+            workbook = load_workbook(output, data_only=True)
+            worksheet = workbook["PP整理後"]
+            headers = [worksheet.cell(1, col).value for col in range(1, worksheet.max_column + 1)]
+            data_row = [worksheet.cell(2, col).value for col in range(1, worksheet.max_column + 1)]
+            workbook.close()
+
+        self.assertEqual(result["rows"], 2)
+        self.assertEqual(result["grand_total"], 17)
+        self.assertEqual(result["dropped_zero"], 0)
+        self.assertIn("total(WK27起)", headers)
+        self.assertEqual(data_row[1], "BASE-1")
+        self.assertEqual(data_row[3], 5)
+        self.assertEqual(data_row[-1], 14)
 
 
 class PpPivotPeriodTests(unittest.TestCase):
