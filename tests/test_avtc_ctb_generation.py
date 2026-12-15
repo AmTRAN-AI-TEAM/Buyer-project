@@ -104,7 +104,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
             eta_workbook = load_workbook(eta_output, data_only=True, read_only=True)
             try:
                 self.assertIn("Sheet1", eta_workbook.sheetnames)
-                self.assertEqual(eta_workbook["ETA"].cell(5, 6).value, 100)
+                self.assertEqual(eta_workbook["Sheet1"].cell(5, 6).value, 100)
             finally:
                 eta_workbook.close()
 

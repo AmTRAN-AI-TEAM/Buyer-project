@@ -148,7 +148,7 @@ class DpsPpMergeTests(unittest.TestCase):
             workbook = load_workbook(output, data_only=True, read_only=True)
             try:
                 worksheet = workbook["DPS+PP"]
-                self.assertEqual(worksheet.cell(4, 1).value, "成品料號")
+                self.assertEqual(worksheet.cell(4, 1).value, "成品料号")
                 self.assertEqual(worksheet.cell(4, 2).value, "2026-06-06")
                 self.assertEqual(worksheet.cell(4, 3).value, "total")
                 self.assertEqual(worksheet.cell(5, 1).value, "P-1")
