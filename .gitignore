@@ -43,6 +43,7 @@ intput/**/*.xlsx
 ctb_eta_days.ini
 AVTC_ctb_eta_days.ini
 Raken_ctb_eta_days.ini
+Raken_ctb_vendor_code_days.ini
 
 # Local tool outputs
 tools/output/

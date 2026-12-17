@@ -15,6 +15,7 @@ from buyer_reports.ctb import (
 
 
 def _write_flexible_template(path: Path) -> None:
+    """建立含 Demand、ETA、Other、Balance 的最小彈性版型測試檔。"""
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "CN CTB"
@@ -35,6 +36,7 @@ def _populate_flexible_sheet(
     part_no: str,
     hidden_columns: tuple[int, ...] = (),
 ) -> None:
+    """在工作表填入一組彈性 CTB 資料，並可指定隱藏歷史週期欄。"""
     dates = (dt.date(2026, 12, 12), dt.date(2026, 12, 19), dt.date(2026, 12, 26))
     worksheet.append(["SMT/SET/JIT", "Row Type", "Part number", *dates])
     worksheet.append([None, None, None, None, None, None])
@@ -47,6 +49,7 @@ def _populate_flexible_sheet(
 
 
 def _write_fixed_template(path: Path) -> None:
+    """建立固定欄位 CTB 範本，並加入產檔時需保留的支援工作表。"""
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "CTB"
@@ -81,6 +84,7 @@ def _write_fixed_template(path: Path) -> None:
 
 class AvtcCtbGenerationTests(unittest.TestCase):
     def test_flexible_template_schedules_eta_and_writes_eta_report(self) -> None:
+        """確認彈性版型會依短缺排 ETA，並產生對應的 ETA 報表。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "alternate CTB.xlsx"
@@ -106,6 +110,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
         self.assertEqual(result["eta_report_rows"], 1)
 
     def test_fixed_template_schedules_eta_and_preserves_support_sheets(self) -> None:
+        """確認固定版型會排入 ETA、保留支援工作表並產生 ETA 報表。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "fixed CTB.xlsx"
@@ -134,6 +139,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
         self.assertEqual(result["eta_report_rows"], 1)
 
     def test_flexible_template_handles_hidden_history_multiple_sheets_and_unknown_category(self) -> None:
+        """確認多工作表彈性版型會保留隱藏歷史、略過無效表及不支援類別。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "multi CTB.xlsx"
@@ -181,6 +187,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
         self.assertEqual(result["eta_report_sheets"], ("East CTB", "West CTB", "Unknown CTB"))
 
     def test_generator_rejects_reversed_date_periods_before_writing_output(self) -> None:
+        """確認日期週期倒序時會報錯，且不留下產出的 CTB 檔案。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "reversed CTB.xlsx"
@@ -202,6 +209,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_flexible_template_recalculates_sumif_demand_and_balance_formula_caches(self) -> None:
+        """確認彈性版型會重算 SUMIF 需求與 Balance 快取，同時保留原公式。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "formula CTB.xlsx"
@@ -249,6 +257,7 @@ class AvtcCtbGenerationTests(unittest.TestCase):
         self.assertEqual(result["scheduled_groups"], 1)
 
     def test_template_discovery_ignores_lock_and_non_ctb_workbooks(self) -> None:
+        """確認範本搜尋會排除 Excel 鎖定檔和非 CTB 檔，找不到時回傳空值。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             valid = root / "customer CTB.xlsx"

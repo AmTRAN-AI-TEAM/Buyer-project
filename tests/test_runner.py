@@ -27,20 +27,25 @@ from buyer_reports.runner_components.models import RunContext
 
 class _Progress:
     def __init__(self, total: int):
+        """建立可記錄進度步驟的輕量替代物，供 runner 測試使用。"""
         self.total = total
         self.steps = []
 
     def __enter__(self):
+        """讓進度替代物可用於 with 區塊，並回傳自身。"""
         return self
 
     def __exit__(self, *_args):
+        """結束 with 區塊且不攔截其中發生的例外。"""
         return False
 
     def step(self, label: str) -> None:
+        """記錄 runner 回報的單一步驟標籤。"""
         self.steps.append(label)
 
 
 def _run_args(root: Path, *, raken_mode: str = "dps-pp") -> argparse.Namespace:
+    """建立 runner 測試共用的命令列參數預設值。"""
     return argparse.Namespace(
         input_dir=root / "input",
         out_dir=root / "output",
@@ -81,6 +86,7 @@ def _run_args(root: Path, *, raken_mode: str = "dps-pp") -> argparse.Namespace:
 
 class RunnerInputTests(unittest.TestCase):
     def test_parser_normalizes_customer_and_rejects_unsupported_customer(self) -> None:
+        """確認 CLI 會正規化客戶名稱，並拒絕不支援的客戶。"""
         args = build_parser(Path("/project")).parse_args(["--customer", "rAkEn", "--raken-mode", "ctb"])
         self.assertEqual(args.customer, "raken")
         self.assertEqual(args.raken_mode, "ctb")
@@ -88,10 +94,12 @@ class RunnerInputTests(unittest.TestCase):
             build_parser(Path("/project")).parse_args(["--customer", "other"])
 
     def test_explicit_input_path_takes_precedence_over_search(self) -> None:
+        """確認使用者指定的輸入檔路徑會優先於資料夾搜尋結果。"""
         explicit = Path("/chosen/DPS.xlsx")
         self.assertEqual(candidate_paths(explicit, Path("/unused"), ("DPS",), "DPS"), [explicit])
 
     def test_candidate_search_excludes_lock_files_and_reports_missing_input(self) -> None:
+        """確認輸入搜尋會忽略 Excel 鎖定檔，找不到指定檔案時會回報錯誤。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir)
             (folder / "old DPS.xlsx").touch()
@@ -102,10 +110,12 @@ class RunnerInputTests(unittest.TestCase):
                 find_input_candidates(folder, ("PP",), "PP")
 
     def test_error_message_formats_system_exit_and_regular_exceptions(self) -> None:
+        """確認 SystemExit 與一般例外都能轉成可顯示的錯誤訊息。"""
         self.assertEqual(_error_message(SystemExit("bad workbook")), "bad workbook")
         self.assertEqual(_error_message(ValueError("bad value")), "bad value")
 
     def test_context_builder_selects_nested_customer_mode_and_scope(self) -> None:
+        """確認 context 會依客戶模式選取巢狀 CTB 輸入與輸出資料夾。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             args = _run_args(root)
@@ -125,6 +135,7 @@ class RunnerInputTests(unittest.TestCase):
         self.assertFalse(contexts[0].legacy)
 
     def test_context_builder_keeps_legacy_explicit_paths_and_root_fallback(self) -> None:
+        """確認舊版明確檔案路徑與 input 根目錄 fallback 仍可建立 legacy context。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             args = _run_args(root)
@@ -140,6 +151,7 @@ class RunnerInputTests(unittest.TestCase):
         self.assertTrue(any("舊版 input 根目錄流程" in warning for warning in args.context_warnings))
 
     def test_context_builder_warns_about_root_files_and_skips_unselected_scopes(self) -> None:
+        """確認 context 建立會警告放錯位置的檔案，並略過未選取的客戶範圍。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             args = _run_args(root)
@@ -162,6 +174,7 @@ class RunnerInputTests(unittest.TestCase):
         self.assertTrue(any("input 根目錄下的 Excel 將不處理" in warning for warning in args.context_warnings))
 
     def test_context_builder_returns_empty_when_no_workbooks_exist(self) -> None:
+        """確認沒有任何 Excel 輸入檔時不會建立執行 context。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             args = _run_args(Path(temp_dir))
             contexts = build_run_contexts(args)
@@ -169,6 +182,7 @@ class RunnerInputTests(unittest.TestCase):
         self.assertEqual(contexts, [])
 
     def test_prompt_and_search_helpers_cover_mode_conditions(self) -> None:
+        """確認模式提示條件、搜尋文字比對和 CTB ETA 設定欄名轉換。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             args = _run_args(Path(temp_dir))
             args.avtc_mode = None
@@ -195,6 +209,7 @@ class RunnerInputTests(unittest.TestCase):
 
 class RunnerWorkflowTests(unittest.TestCase):
     def test_ctb_only_mode_dispatches_only_ctb_runner(self) -> None:
+        """確認 CTB-only 模式只呼叫 CTB runner，不執行 DPS、PP 或 DPS+PP。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             context = RunContext(
@@ -231,6 +246,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         run_dps_pp.assert_not_called()
 
     def test_avtc_ctb_runner_routes_input_and_reports_progress(self) -> None:
+        """確認 AVTC/CTB runner 尋找模板、呼叫產生器並回報進度與 compare 警告。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "input" / "AVTC CTB.xlsx"
@@ -275,6 +291,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         warn.assert_called_once()  # --compare is reported as unsupported for CTB
 
     def test_raken_ctb_runner_routes_direct_workflow_with_vendor_settings(self) -> None:
+        """確認 RAKEN/CTB runner 傳入 Vendor lead days 設定並回報進度與警告。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source = root / "input" / "RAKEN CTB.xlsx"
@@ -323,6 +340,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         warn.assert_called_once()  # generator warning is surfaced to the run summary
 
     def test_direct_ctb_runner_failures_report_stale_output_state(self) -> None:
+        """確認 AVTC/RAKEN CTB 執行失敗時會回報是否存在舊輸出檔。"""
         cases = (
             ("AVTC", "avtc_mode", "ctb", "find_optional_ctb_template_workbook", None, True),
             ("RAKEN", "raken_mode", "ctb", "find_raken_ctb_workbook", SystemExit("bad RAKEN CTB"), False),
@@ -362,6 +380,7 @@ class RunnerWorkflowTests(unittest.TestCase):
                     self.assertEqual(len(progress.steps), 3)
 
     def test_failed_dps_pp_gates_ctb_to_avoid_using_a_stale_output(self) -> None:
+        """確認 DPS+PP 失敗時會停止後續 CTB，避免沿用過期結果。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             context = RunContext(
@@ -401,6 +420,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         run_ctb.assert_not_called()
 
     def test_no_inputs_returns_failure_and_all_skipped_tasks_return_success(self) -> None:
+        """確認沒有輸入時整體執行失敗，而所有工作都明確略過時回報成功。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             args = _run_args(root)
@@ -433,6 +453,7 @@ class RunnerWorkflowTests(unittest.TestCase):
                     self.assertTrue(run_reports(args))
 
     def test_startup_cancelled_stops_before_report_tasks(self) -> None:
+        """確認啟動設定階段取消後，不會開始執行報表工作。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             context = RunContext(
@@ -460,6 +481,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         run_dps.assert_not_called()
 
     def test_full_dps_pp_workflow_runs_enabled_tasks_and_passes_cutoff_to_ctb(self) -> None:
+        """確認 DPS/PP 工作流程依序執行，並把 DPS 截止日傳給 CTB runner。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             context = RunContext(
@@ -498,6 +520,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         self.assertEqual(run_ctb.call_args.kwargs["dps_cutoff_end"], cutoff)
 
     def test_single_dps_runner_reports_success_and_uses_compare_when_requested(self) -> None:
+        """確認單一 DPS runner 能成功產出，且 compare 選項會觸發比對。"""
         from buyer_reports.runner import run_dps_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -530,6 +553,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         compare.assert_called_once()
 
     def test_merged_dps_runner_skips_compare_but_reports_success(self) -> None:
+        """確認合併 DPS runner 可成功執行，並在 compare 不適用時發出警告。"""
         from buyer_reports.runner import run_dps_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -560,6 +584,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         warn.assert_called_once()
 
     def test_report_runners_return_actionable_failure_and_stale_output_flag(self) -> None:
+        """確認 DPS/PP 找不到來源時會回傳可讀錯誤及舊輸出檔狀態。"""
         from buyer_reports.runner import run_dps_report, run_pp_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -592,6 +617,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         self.assertEqual(pp_result["error"], "missing input")
 
     def test_pp_runner_handles_flat_workbook_summary_and_compare(self) -> None:
+        """確認 PP runner 能處理平面工作表摘要，並依設定執行 compare。"""
         from buyer_reports.runner import run_pp_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -632,6 +658,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         compare.assert_called_once()
 
     def test_dps_pp_runner_passes_selected_settings_and_returns_cutoff(self) -> None:
+        """確認 DPS+PP runner 傳遞選定設定，並回傳產生的 DPS 截止日。"""
         from buyer_reports.runner import run_dps_pp_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -679,6 +706,7 @@ class RunnerWorkflowTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["late_dps_mode"], "drop")
 
     def test_dps_pp_runner_rejects_invalid_current_week_before_generation(self) -> None:
+        """確認目前週別格式錯誤時會回報失敗，且不呼叫 DPS+PP 產生器。"""
         from buyer_reports.runner import run_dps_pp_report
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -706,6 +734,7 @@ class RunnerWorkflowTests(unittest.TestCase):
 class RunnerMainTests(unittest.TestCase):
     @staticmethod
     def _sheet_config(root: Path) -> dict:
+        """建立 main 測試所需的工作表辨識設定與客戶預設值。"""
         return {
             "path": root / "buyer_reports.ini",
             "loaded": False,
@@ -721,6 +750,7 @@ class RunnerMainTests(unittest.TestCase):
         }
 
     def test_main_defaults_modes_and_returns_report_success(self) -> None:
+        """確認 main 載入設定後套用預設模式，並將成功結果轉成 exit code 0。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             with (
@@ -738,6 +768,7 @@ class RunnerMainTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0].raken_mode, "dps-pp")
 
     def test_main_maps_interrupt_and_unexpected_exceptions_to_exit_codes(self) -> None:
+        """確認 main 將使用者中斷與未預期例外轉成不同結束碼並記錄錯誤。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             with ExitStack() as stack:

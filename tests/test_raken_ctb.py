@@ -22,10 +22,12 @@ from buyer_reports.raken_ctb import (
 
 class RakenCtbTests(unittest.TestCase):
     def test_raken_settings_column_is_named_vender_code(self) -> None:
+        """確認 RAKEN 的設定欄位使用 Vendor Code 對應的顯示名稱。"""
         self.assertEqual(_ctb_eta_column_label("RAKEN", "Vendor Code"), "Vender code")
         self.assertEqual(_ctb_eta_column_label("AVTC", "Supplier site"), "Supplier site")
 
     def test_vendor_code_requires_letters_and_digits(self) -> None:
+        """確認 Vendor Code 僅接受英數混合值，並將小寫字母轉成大寫。"""
         self.assertEqual(normalize_vendor_code("CNV11390"), "CNV11390")
         self.assertEqual(normalize_vendor_code("cnv114623"), "CNV114623")
         self.assertEqual(normalize_vendor_code(349), "")
@@ -34,6 +36,7 @@ class RakenCtbTests(unittest.TestCase):
         self.assertEqual(normalize_vendor_code("CNV 11390"), "")
 
     def test_balance_ttl_closes_block_without_becoming_a_schedule_group(self) -> None:
+        """確認 Balance TTL 會結束分組區塊，但不會成為排程目標。"""
         rows = [
             _RakenRow(7, "demand", "P100", "", "", None, [0]),
             _RakenRow(8, "demand", "P200", "", "", None, [0]),
@@ -49,6 +52,7 @@ class RakenCtbTests(unittest.TestCase):
         self.assertEqual([group.balance.row for group in groups], [13, 14])
 
     def test_ratio_allocations_are_whole_numbers_and_preserve_total(self) -> None:
+        """確認按比例分配後的數量是整數，且加總維持原總量。"""
         self.assertEqual(
             _round_allocations({"CNV100": 3, "CNV200": 1}, 11),
             {"CNV100": 8, "CNV200": 3},
@@ -56,6 +60,7 @@ class RakenCtbTests(unittest.TestCase):
         self.assertEqual(_round_allocations({5: 2, 6: 1}, 2), {5: 1, 6: 1})
 
     def test_direct_ctb_uses_positive_opo_and_vendor_ratio(self) -> None:
+        """確認產生 CTB 時只將 OPO 正數的 Vendor 納入 ETA 比例分配。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "raken.xlsx"
             output = Path(temp_dir) / "CTB.xlsx"
@@ -138,6 +143,7 @@ class RakenCtbTests(unittest.TestCase):
                 result.close()
 
     def test_raken_dps_pp_input_check_only_requires_dps_and_pp(self) -> None:
+        """確認舊版 RAKEN DPS/PP 模式的來源檢查會檢查 DPS 與 PP。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             input_root = Path(temp_dir) / "input"
             expected = (
@@ -157,6 +163,7 @@ class RakenCtbTests(unittest.TestCase):
             pp_check.assert_called_once()
 
     def test_missing_raken_ctb_is_reported_instead_of_exiting(self) -> None:
+        """確認找不到 RAKEN CTB 檔案時會回報 missing 狀態，而非直接結束。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             checks = check_sources("RAKEN", "ctb", Path(temp_dir) / "input")
         self.assertEqual(len(checks), 1)
