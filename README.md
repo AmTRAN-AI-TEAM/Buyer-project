@@ -454,9 +454,9 @@ AVTC 的 `CTB.xlsx` 在 `ctb` 模式直接由輸入 CTB 版型產出；RAKEN 使
 | AVTC DPS+PP 模式 | 只需要 DPS、PP 原始檔，不產出 CTB / ETA |
 | AVTC CTB 模式 | 只需要一份檔名含 `CTB`、且至少有一個工作表名稱含 `CTB` 的工作簿；程式會自動辨識日期期間、類別與 Demand/ETA/other/Balance 核心結構，不要求固定欄位位置 |
 | RAKEN DPS_PP 模式 | 只處理 `input/RAKEN/DPS_PP/`，產出 DPS整理後、PP整理後與 `DPS+PP.xlsx`；不啟動 CTB |
-| RAKEN CTB 模式 | 只處理 `input/RAKEN/CTB/`，讀取 CTB 工作表的 Part No、Vendor Code、OPO、Demand/ETA/Balance 與日期期間；不需要 DPS_PP、reference 或 shortage |
-| RAKEN CTB Vendor Code | Vendor Code 必須英數混合；純數字、空白與不符合格式者排除。只從 ETA 且 `OPO > 0` 的列建立提前天數選單，同一 Vendor Code 只設定一次 |
-| RAKEN CTB ETA | OPO 空白或 `0` 視為沒有 Open PO，不新增 ETA；不足量按各 Vendor Code 的 OPO 比例分配，再依各 Vendor Code 提前天數往前排程 |
+| RAKEN CTB 模式 | 只處理 `input/RAKEN/CTB/`，讀取 CTB 工作表的 Part No、Vendor Code、OPO、MOQ、Demand/ETA/Balance 與日期期間；必須有 MOQ 欄位，但個別列可留白；不需要 DPS_PP、reference 或 shortage |
+| RAKEN CTB Vendor Code | Vendor Code 必須英數混合；純數字、空白與不符合格式者排除。只從 ETA 且 `OPO > 0`、MOQ 為正數的列建立提前天數選單，同一 Vendor Code 只設定一次 |
+| RAKEN CTB ETA | OPO 空白或 `0`、Vendor Code 無效，或 MOQ 空白／非正數的 ETA 列不新增 ETA；同料號不足量先向上取整至可排供應商中最大的 MOQ，再按 MOQ 整批數與 Vendor Code 的 OPO 比例分配，因此每列新增 ETA 都是該料號最大 MOQ 的倍數；並依提前天數往前排程，取整後的多餘數量會計入後續期間 Balance。缺少 MOQ 的列會在首個日期欄以紅字顯示「缺少MOQ資訊，不進行排程」 |
 | AVTC CTB 版型 | 保留原始表頭、日期欄、列順序、公式與格式；只清除 ETA 期間值，再依 Balance 排程填值 |
 | AVTC ETA | 先以 ETA 全空計算；每次找到負 Balance 就回推 SET/AV BAR=14、SMT/PD2/PD2&SET=28、JIT=7 天並重新計算後續 Balance；未辨識類別略過，不參考 PO 數量或 MOQ |
 | AVTC Demand | CTB-only 直接沿用輸入 CTB 的 Demand，不由 DPS+PP/BOM 重建 |
@@ -477,9 +477,9 @@ RAKEN CTB 會輸出可獨立開啟的 CTB 工作表，保留輸入 CTB 的欄位
 
 | 欄位 | RAKEN 規則 |
 |---|---|
-| Part No / Vendor Code / OPO | 由輸入 CTB 原樣讀取；Vendor Code 只接受英數混合，純數字不納入選單 |
+| Part No / Vendor Code / OPO / MOQ | 由輸入 CTB 原樣讀取；Vendor Code 只接受英數混合，純數字不納入選單；MOQ 欄位必須存在 |
 | Demand / ETA / Balance | 依輸入列類型與 Part No 組成排程群組，支援多列 Demand、ETA、Balance |
-| 日期期間欄 | 依輸入日期標題辨識；既有 ETA 保留，新增 ETA 只寫入 OPO > 0 的 ETA 列 |
+| 日期期間欄 | 依輸入日期標題辨識；輸出 ETA 只寫入 OPO > 0、Vendor Code 有效且 MOQ 為正數的 ETA 列；每列 ETA 為同料號最大 MOQ 的倍數；負數以紅字顯示，數量使用千分位格式 |
 | Balance | 以輸入 Balance 為基準，加入排程後的 ETA 累計量直接寫入數值 |
 | ETA.xlsx | 依新增 ETA 輸出 Part No、Vendor Code、PO Remain 與期間數量 |
 

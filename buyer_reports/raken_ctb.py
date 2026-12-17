@@ -13,12 +13,12 @@ import datetime as dt
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Border, Side
+from openpyxl.styles import Border, Font, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import column_index_from_string
 
@@ -31,6 +31,8 @@ RAKEN_CTB_SHEET = "CTB"
 RAKEN_CTB_OUTPUT_NAME = "CTB.xlsx"
 RAKEN_CTB_ETA_OUTPUT_NAME = "ETA.xlsx"
 _VENDOR_CODE_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+$")
+_QUANTITY_NUMBER_FORMAT = "#,##0.##;[Red]-#,##0.##;0"
+_MISSING_MOQ_MESSAGE = "缺少MOQ資訊，不進行排程"
 
 
 def _text(value: Any) -> str:
@@ -126,6 +128,7 @@ class RakenCtbLayout:
     opo_col: int
     row_type_col: int
     period_columns: tuple[int, ...]
+    moq_col: int | None = None
 
 
 @dataclass
@@ -138,6 +141,7 @@ class _RakenRow:
     opo: float | None
     values: list[float]
     row_label: str = ""
+    moq: float | None = None
 
 
 @dataclass
@@ -149,7 +153,7 @@ class _RakenGroup:
 
 def _find_layout(ws) -> RakenCtbLayout | None:
     header_row = None
-    part_col = vendor_col = opo_col = row_type_col = None
+    part_col = vendor_col = opo_col = row_type_col = moq_col = None
     header_values = list(
         ws.iter_rows(min_row=1, max_row=min(ws.max_row, 12), values_only=True)
     )
@@ -158,14 +162,16 @@ def _find_layout(ws) -> RakenCtbLayout | None:
         candidate_part = _find_header_column(headers, ("Part No", "Item", "ITEM", "料号"))
         candidate_vendor = _find_header_column(headers, ("Vendor Code", "Vender Code"))
         candidate_opo = _find_header_column(headers, ("OPO", "Open PO"))
+        candidate_moq = _find_header_column(headers, ("MOQ", "Minimum Order Quantity"))
         candidate_type = _find_header_column(headers, ("Row Type", "进料时间", "demand"))
         if candidate_part and candidate_vendor and candidate_opo and candidate_type:
             header_row = row_number
-            part_col, vendor_col, opo_col, row_type_col = (
+            part_col, vendor_col, opo_col, row_type_col, moq_col = (
                 candidate_part,
                 candidate_vendor,
                 candidate_opo,
                 candidate_type,
+                candidate_moq,
             )
             break
     if header_row is None:
@@ -194,6 +200,7 @@ def _find_layout(ws) -> RakenCtbLayout | None:
         opo_col=opo_col,
         row_type_col=row_type_col,
         period_columns=tuple(best_dates),
+        moq_col=moq_col,
     )
 
 
@@ -216,6 +223,8 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
             raise ValueError(
                 f"{path.name} 的 CTB 無法辨識 Part No、Vendor Code、OPO、列類型與日期期間"
             )
+        if layout.moq_col is None:
+            raise ValueError(f"{path.name} 的 CTB 缺少 MOQ 欄位，無法開始排程")
         return layout
     finally:
         wb.close()
@@ -223,17 +232,22 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
 
 def find_raken_ctb_workbook(input_dir: Path) -> Path:
     candidates = []
+    missing_moq_errors: list[str] = []
     for path in input_dir.glob("*.xlsx"):
         if path.name.startswith("~$"):
             continue
         try:
             read_raken_ctb_layout(path)
-        except Exception:
+        except Exception as exc:
+            if "缺少 MOQ 欄位" in str(exc):
+                missing_moq_errors.append(str(exc))
             continue
         candidates.append(path)
     if not candidates:
+        if missing_moq_errors:
+            raise ValueError("；".join(missing_moq_errors))
         raise ValueError(
-            f"找不到 RAKEN CTB 原檔：{input_dir} 內需有包含 CTB、Vendor Code、OPO 與日期期間的 .xlsx"
+            f"找不到 RAKEN CTB 原檔：{input_dir} 內需有包含 CTB、Vendor Code、OPO、MOQ 與日期期間的 .xlsx"
         )
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
@@ -256,7 +270,13 @@ def read_raken_ctb_vendor_codes(path: Path) -> tuple[tuple[str, str], ...]:
         ws = wb[layout.sheet_name]
         result: dict[str, tuple[str, str]] = {}
         supplier_col = _find_supplier_column(ws, layout)
-        max_col = max(layout.row_type_col, layout.vendor_col, layout.opo_col, supplier_col or 0)
+        max_col = max(
+            layout.row_type_col,
+            layout.vendor_col,
+            layout.opo_col,
+            layout.moq_col or 0,
+            supplier_col or 0,
+        )
         for values in ws.iter_rows(
             min_row=layout.header_row + 1,
             max_row=ws.max_row,
@@ -267,7 +287,8 @@ def read_raken_ctb_vendor_codes(path: Path) -> tuple[tuple[str, str], ...]:
                 continue
             code = normalize_vendor_code(values[layout.vendor_col - 1])
             opo = _number(values[layout.opo_col - 1])
-            if not code or opo is None or opo <= 0:
+            moq = _number(values[layout.moq_col - 1]) if layout.moq_col else None
+            if not code or opo is None or opo <= 0 or moq is None or moq <= 0:
                 continue
             supplier = _text(values[supplier_col - 1]) if supplier_col else ""
             result.setdefault(code.casefold(), (code, supplier))
@@ -353,7 +374,11 @@ def _read_rows(ws, layout: RakenCtbLayout, periods: Sequence[Period]) -> list[_R
     rows: list[_RakenRow] = []
     period_columns = [period.source_col for period in periods]
     supplier_col = _find_supplier_column(ws, layout)
-    max_col = max(period_columns + [layout.part_col, layout.vendor_col, layout.opo_col, layout.row_type_col])
+    max_col = max(
+        period_columns
+        + [layout.part_col, layout.vendor_col, layout.opo_col, layout.row_type_col]
+        + ([layout.moq_col] if layout.moq_col else [])
+    )
     for row_number, row_values in enumerate(
         ws.iter_rows(
             min_row=layout.header_row + 1,
@@ -388,6 +413,11 @@ def _read_rows(ws, layout: RakenCtbLayout, periods: Sequence[Period]) -> list[_R
                 opo=_number(row_values[layout.opo_col - 1] if layout.opo_col <= len(row_values) else None),
                 values=values,
                 row_label=_text(raw_row_type),
+                moq=(
+                    _number(row_values[layout.moq_col - 1])
+                    if layout.moq_col and layout.moq_col <= len(row_values)
+                    else None
+                ),
             )
         )
     return rows
@@ -518,6 +548,21 @@ def _period_index(periods: Sequence[Period], target: dt.date | None) -> int | No
     return dated[-1][0]
 
 
+def _round_up_to_multiple(value: float, multiple: float) -> int:
+    """Round a positive quantity up to the next multiple of its MOQ."""
+    quantity = _number(value)
+    step = _number(multiple)
+    if quantity is None or step is None or quantity <= 0 or step <= 0:
+        return 0
+    decimal_quantity = Decimal(str(quantity))
+    decimal_step = Decimal(str(step))
+    rounded = (
+        (decimal_quantity / decimal_step).to_integral_value(rounding=ROUND_CEILING)
+        * decimal_step
+    )
+    return int(rounded.to_integral_value(rounding=ROUND_CEILING))
+
+
 def _schedule_group(
     group: _RakenGroup,
     periods: Sequence[Period],
@@ -527,7 +572,11 @@ def _schedule_group(
 ) -> tuple[dict[int, list[float]], list[str]]:
     eligible = [
         row for row in group.eta_rows
-        if row.vendor_code and row.opo is not None and row.opo > 0
+        if row.vendor_code
+        and row.opo is not None
+        and row.opo > 0
+        and row.moq is not None
+        and row.moq > 0
     ]
     schedules: dict[int, list[float]] = {
         row.row: [0.0] * len(periods) for row in group.eta_rows
@@ -545,18 +594,27 @@ def _schedule_group(
         row.row: row.opo for row in eligible
         if row.opo is not None and row.opo > 0
     }
+    group_moq = max(
+        int(Decimal(str(row.moq)).to_integral_value(rounding=ROUND_CEILING))
+        for row in eligible
+        if row.moq is not None
+    )
     for period_index in range(len(periods)):
         effective_balance = baseline[period_index] + sum(generated[: period_index + 1])
         if effective_balance >= 0:
             continue
         shortage = -effective_balance
-        vendor_allocations = _round_allocations(
-            _vendor_allocation(shortage, eligible), shortage
+        rounded_shortage = _round_up_to_multiple(shortage, group_moq)
+        moq_lots = rounded_shortage // group_moq if group_moq else 0
+        vendor_lot_allocations = _round_allocations(
+            _vendor_allocation(moq_lots, eligible), moq_lots
         )
-        if not vendor_allocations:
+        if not vendor_lot_allocations:
             warnings.append(f"{group.balance.row} 列沒有 OPO > 0 的有效 Vendor Code，無法分配不足量")
             break
-        for vendor_key, quantity in vendor_allocations.items():
+        for vendor_key, lot_count in vendor_lot_allocations.items():
+            if lot_count <= 0:
+                continue
             vendor_rows = [row for row in eligible if row.vendor_code.casefold() == vendor_key]
             days = int(lead_days.get(vendor_key, 15))
             target_date = periods[period_index].start
@@ -570,14 +628,32 @@ def _schedule_group(
                     f"{group.balance.row} 列 Vendor Code {vendor_rows[0].vendor_code} "
                     "提前天數無法補足目前期間，已排入最早可用期間"
                 )
-            row_allocations = _round_allocations(
+            row_lot_allocations = _round_allocations(
                 {row.row: row_opo[row.row] or 0 for row in vendor_rows},
-                quantity,
+                lot_count,
             )
-            for row_number, row_quantity in row_allocations.items():
+            for row_number, row_lots in row_lot_allocations.items():
+                row_quantity = row_lots * group_moq
                 schedules[row_number][target_index] += row_quantity
-            generated[target_index] += quantity
+                generated[target_index] += row_quantity
     return schedules, warnings
+
+
+def _apply_quantity_formats(ws, layout: RakenCtbLayout, last_row: int) -> None:
+    quantity_columns = list(layout.period_columns)
+    quantity_columns.append(layout.opo_col)
+    if layout.moq_col:
+        quantity_columns.append(layout.moq_col)
+    for row_number in range(layout.header_row + 1, last_row + 1):
+        for col in quantity_columns:
+            cell = ws.cell(row_number, col)
+            cell.number_format = _QUANTITY_NUMBER_FORMAT
+            if (
+                isinstance(cell.value, (int, float))
+                and not isinstance(cell.value, bool)
+                and cell.value < 0
+            ):
+                cell.font = Font(color="FFFF0000")
 
 
 def _write_period_values(
@@ -834,7 +910,10 @@ def generate_raken_ctb(
         periods = _periods(source_ws, layout)
         rows = _read_rows(source_ws, layout, periods)
         period_columns = [period.source_col for period in periods]
-        copy_last_col = max(period_columns, default=layout.row_type_col)
+        copy_last_col = max(
+            period_columns + [layout.row_type_col, layout.opo_col]
+            + ([layout.moq_col] if layout.moq_col else [])
+        )
         values_by_cell: dict[tuple[int, int], Any] = {}
         demand_rows = {row.row for row in rows if row.row_type == "demand"}
         for row_number, values in enumerate(
@@ -875,6 +954,15 @@ def generate_raken_ctb(
 
         all_schedules: dict[int, list[float]] = {}
         warnings: list[str] = []
+        missing_moq_rows = {
+            row.row
+            for row in rows
+            if row.row_type == "eta" and (row.moq is None or row.moq <= 0)
+        }
+        if missing_moq_rows:
+            warnings.append(
+                f"{len(missing_moq_rows)} 列 ETA 缺少 MOQ 資訊，已標註且不排程"
+            )
         for group in groups:
             baseline, used_fallback = _formula_balance_baseline(
                 group,
@@ -908,6 +996,12 @@ def generate_raken_ctb(
                     generated_row,
                     blank_zeros=True,
                 )
+                if row.row in missing_moq_rows and period_columns:
+                    warning_cell = target_ws.cell(row.row, period_columns[0])
+                    warning_cell.value = _MISSING_MOQ_MESSAGE
+                    warning_cell.font = Font(color="FFFF0000")
+
+        _apply_quantity_formats(target_ws, layout, source_ws.max_row)
 
         balance_border = Border(bottom=Side(style="medium", color="000000"))
 
@@ -968,6 +1062,7 @@ def generate_raken_ctb(
             "eta_rows": sum(row.row_type == "eta" for row in rows),
             "balance_rows": len(groups),
             "generated_eta_rows": len(eta_rows),
+            "missing_moq_eta_rows": len(missing_moq_rows),
             "warnings": tuple(dict.fromkeys(warnings)),
             "vendor_codes": tuple(code for code, _supplier in read_raken_ctb_vendor_codes(input_path)),
         }

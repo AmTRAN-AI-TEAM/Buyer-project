@@ -23,6 +23,7 @@ from .dps_pp import week_label_for_date
 ETA_OUTPUT_NAME = "ETA.xlsx"
 ETA_SHEET_NAME = "Sheet1"
 ETA_FIRST_PERIOD_COL = 5
+_QUANTITY_NUMBER_FORMAT = "#,##0.##;[Red]-#,##0.##;0"
 
 
 @dataclass(frozen=True)
@@ -92,11 +93,15 @@ def _write_eta_sheet(
     for row_idx, row in enumerate(rows, start=5):
         write_text_cell(ws.cell(row_idx, 1), row.model)
         write_text_cell(ws.cell(row_idx, 2), row.part_no)
-        write_number_cell(ws.cell(row_idx, 3), clean_number(row.po_remain))
+        po_remain_cell = ws.cell(row_idx, 3)
+        write_number_cell(po_remain_cell, clean_number(row.po_remain))
+        _format_quantity_cell(po_remain_cell)
         write_text_cell(ws.cell(row_idx, 4), row.vendor)
         for offset, value in enumerate(row.eta, start=ETA_FIRST_PERIOD_COL):
             if value:
-                write_number_cell(ws.cell(row_idx, offset), clean_number(value))
+                eta_cell = ws.cell(row_idx, offset)
+                write_number_cell(eta_cell, clean_number(value))
+                _format_quantity_cell(eta_cell)
 
     last_col = max(ETA_FIRST_PERIOD_COL + len(periods) - 1, 4)
     last_row = max(len(rows) + 4, 4)
@@ -118,6 +123,12 @@ def _write_eta_sheet(
     for col in range(ETA_FIRST_PERIOD_COL, last_col + 1):
         ws.column_dimensions[get_column_letter(col)].width = 13
     autosize(ws, maximum=28)
+
+
+def _format_quantity_cell(cell) -> None:
+    cell.number_format = _QUANTITY_NUMBER_FORMAT
+    if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool) and cell.value < 0:
+        cell.font = Font(color="FFFF0000")
 
 
 def write_eta_reports(

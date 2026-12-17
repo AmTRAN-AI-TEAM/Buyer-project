@@ -73,6 +73,7 @@ class RakenCtbTests(unittest.TestCase):
             worksheet.cell(2, 19).value = dt.date(2026, 12, 15)
             worksheet.cell(3, 1).value = "ITEM"
             worksheet.cell(3, 6).value = "Vendor Code"
+            worksheet.cell(3, 8).value = "MOQ"
             worksheet.cell(3, 13).value = "Open PO"
             worksheet.cell(3, 14).value = "demand"
             worksheet.cell(4, 1).value = "P1"
@@ -84,14 +85,17 @@ class RakenCtbTests(unittest.TestCase):
             worksheet.cell(5, 1).value = "P1"
             worksheet.cell(5, 6).value = "CNV100"
             worksheet.cell(5, 13).value = 3
+            worksheet.cell(5, 8).value = 1
             worksheet.cell(5, 14).value = "ETA"
             worksheet.cell(6, 1).value = "P1"
             worksheet.cell(6, 6).value = "CNV200"
             worksheet.cell(6, 13).value = 1
+            worksheet.cell(6, 8).value = 1
             worksheet.cell(6, 14).value = "ETA"
             worksheet.cell(7, 1).value = "P1"
             worksheet.cell(7, 6).value = "CNV300"
             worksheet.cell(7, 13).value = 0
+            worksheet.cell(7, 8).value = 1
             worksheet.cell(7, 14).value = "ETA"
             worksheet.cell(5, 17).value = 20
             worksheet.cell(7, 17).value = 2
@@ -109,6 +113,7 @@ class RakenCtbTests(unittest.TestCase):
 
             layout = read_raken_ctb_layout(source)
             self.assertEqual(layout.period_columns, (17, 18, 19))
+            self.assertEqual(layout.moq_col, 8)
             self.assertEqual(
                 read_raken_ctb_vendor_codes(source),
                 (("CNV100", ""), ("CNV200", "")),
@@ -126,6 +131,8 @@ class RakenCtbTests(unittest.TestCase):
                 sheet = result["CTB"]
                 self.assertEqual(sheet.cell(4, 15).value, 6)
                 self.assertEqual(sheet.cell(4, 17).value, -11)
+                self.assertEqual(sheet.cell(4, 17).number_format, "#,##0.##;[Red]-#,##0.##;0")
+                self.assertEqual(sheet.cell(4, 17).font.color.rgb, "FFFF0000")
                 self.assertEqual(sheet.cell(5, 17).value, 8)
                 self.assertEqual(sheet.cell(6, 17).value, 3)
                 self.assertIsNone(sheet.cell(7, 17).value)
@@ -141,6 +148,142 @@ class RakenCtbTests(unittest.TestCase):
                 self.assertIsNone(sheet.cell(5, 1).border.bottom.style)
             finally:
                 result.close()
+
+    def test_direct_ctb_rounds_shortage_to_largest_moq_and_carries_forward(self) -> None:
+        """確認同料號以最大 MOQ 取整，且取整後的 ETA 會抵扣後續不足量。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "raken.xlsx"
+            output = Path(temp_dir) / "CTB.xlsx"
+            eta_output = Path(temp_dir) / "ETA.xlsx"
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "CTB"
+            for col, day in zip((17, 18, 19), (1, 8, 15)):
+                worksheet.cell(2, col).value = dt.date(2026, 12, day)
+            worksheet.cell(3, 1).value = "Part No"
+            worksheet.cell(3, 6).value = "Vendor Code"
+            worksheet.cell(3, 8).value = "MOQ"
+            worksheet.cell(3, 13).value = "OPO"
+            worksheet.cell(3, 14).value = "Row Type"
+            worksheet.cell(4, 1).value = "P1"
+            worksheet.cell(4, 14).value = "Demand"
+            worksheet.cell(4, 18).value = 10688
+            worksheet.cell(4, 19).value = 8643
+            worksheet.cell(5, 1).value = "P1"
+            worksheet.cell(5, 6).value = "CNV100"
+            worksheet.cell(5, 8).value = 5000
+            worksheet.cell(5, 13).value = 3
+            worksheet.cell(5, 14).value = "ETA"
+            worksheet.cell(6, 1).value = "P1"
+            worksheet.cell(6, 6).value = "CNV200"
+            worksheet.cell(6, 8).value = 10000
+            worksheet.cell(6, 13).value = 1
+            worksheet.cell(6, 14).value = "ETA"
+            worksheet.cell(7, 1).value = "P1"
+            worksheet.cell(7, 14).value = "Balance"
+            for col, balance in zip((17, 18, 19), (-5669, -16357, -25000)):
+                worksheet.cell(7, col).value = balance
+            workbook.save(source)
+            workbook.close()
+
+            info = generate_raken_ctb(
+                source,
+                output,
+                eta_output,
+                lead_days_by_vendor_code={"CNV100": 0, "CNV200": 0},
+            )
+
+            result = load_workbook(output, data_only=True, read_only=True)
+            try:
+                sheet = result["CTB"]
+                for col in (17, 18, 19):
+                    row5_quantity = sheet.cell(5, col).value or 0
+                    row6_quantity = sheet.cell(6, col).value or 0
+                    self.assertEqual(row5_quantity + row6_quantity, 10000)
+                    self.assertEqual(row5_quantity % 10000, 0)
+                    self.assertEqual(row6_quantity % 10000, 0)
+                    self.assertEqual(sheet.cell(5, col).number_format, "#,##0.##;[Red]-#,##0.##;0")
+                self.assertEqual(sheet.cell(5, 17).value, 10000)
+                self.assertIsNone(sheet.cell(6, 17).value)
+                self.assertEqual(info["generated_eta_rows"], 1)
+            finally:
+                result.close()
+
+            eta_result = load_workbook(eta_output, data_only=True, read_only=True)
+            try:
+                self.assertEqual(eta_result.active.cell(5, 5).value, 10000)
+                self.assertEqual(eta_result.active.cell(5, 5).number_format, "#,##0.##;[Red]-#,##0.##;0")
+            finally:
+                eta_result.close()
+
+    def test_missing_moq_value_passes_input_check_but_marks_eta_row(self) -> None:
+        """確認 MOQ 欄位存在時空白值可通過檢查，並紅字標註而不排程。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_root = Path(temp_dir) / "input"
+            input_dir = input_root / "RAKEN" / "CTB"
+            input_dir.mkdir(parents=True)
+            source = input_dir / "raken.xlsx"
+            output = Path(temp_dir) / "CTB.xlsx"
+            eta_output = Path(temp_dir) / "ETA.xlsx"
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "CTB"
+            for col, day in zip((17, 18, 19), (1, 8, 15)):
+                worksheet.cell(2, col).value = dt.date(2026, 12, day)
+            worksheet.cell(3, 1).value = "Part No"
+            worksheet.cell(3, 6).value = "Vendor Code"
+            worksheet.cell(3, 8).value = "MOQ"
+            worksheet.cell(3, 13).value = "OPO"
+            worksheet.cell(3, 14).value = "Row Type"
+            worksheet.cell(4, 1).value = "P1"
+            worksheet.cell(4, 6).value = "CNV100"
+            worksheet.cell(4, 13).value = 3
+            worksheet.cell(4, 14).value = "ETA"
+            worksheet.cell(5, 1).value = "P1"
+            worksheet.cell(5, 14).value = "Balance"
+            worksheet.cell(5, 17).value = -100
+            workbook.save(source)
+            workbook.close()
+
+            checks = check_sources("RAKEN", "ctb", input_root)
+            self.assertEqual(checks[0].status, "ok")
+            self.assertEqual(read_raken_ctb_vendor_codes(source), ())
+            info = generate_raken_ctb(source, output, eta_output, lead_days_by_vendor_code={"CNV100": 0})
+            self.assertEqual(info["generated_eta_rows"], 0)
+            self.assertEqual(info["missing_moq_eta_rows"], 1)
+
+            result = load_workbook(output, data_only=True, read_only=True)
+            try:
+                warning_cell = result["CTB"].cell(4, 17)
+                self.assertEqual(warning_cell.value, "缺少MOQ資訊，不進行排程")
+                self.assertEqual(warning_cell.font.color.rgb, "FFFF0000")
+                self.assertIsNone(result["CTB"].cell(4, 18).value)
+            finally:
+                result.close()
+
+    def test_raken_ctb_input_requires_moq_header(self) -> None:
+        """確認來源 CTB 缺少 MOQ 欄位時，檢查會阻止排程。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_root = Path(temp_dir) / "input"
+            input_dir = input_root / "RAKEN" / "CTB"
+            input_dir.mkdir(parents=True)
+            source = input_dir / "raken.xlsx"
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "CTB"
+            for col, day in zip((17, 18, 19), (1, 8, 15)):
+                worksheet.cell(2, col).value = dt.date(2026, 12, day)
+            worksheet.cell(3, 1).value = "Part No"
+            worksheet.cell(3, 6).value = "Vendor Code"
+            worksheet.cell(3, 13).value = "OPO"
+            worksheet.cell(3, 14).value = "Row Type"
+            workbook.save(source)
+            workbook.close()
+
+            checks = check_sources("RAKEN", "ctb", input_root)
+
+        self.assertEqual(checks[0].status, "missing")
+        self.assertIn("缺少 MOQ 欄位", checks[0].detail)
 
     def test_raken_dps_pp_input_check_only_requires_dps_and_pp(self) -> None:
         """確認舊版 RAKEN DPS/PP 模式的來源檢查會檢查 DPS 與 PP。"""
