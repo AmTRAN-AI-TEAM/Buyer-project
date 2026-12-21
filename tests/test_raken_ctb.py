@@ -289,6 +289,8 @@ class RakenCtbTests(unittest.TestCase):
             result = load_workbook(output, data_only=False, read_only=True)
             try:
                 sheet = result["CTB"]
+                self.assertEqual(sheet.cell(2, 17).value.date(), dt.date(2026, 12, 1))
+                self.assertEqual(sheet.cell(2, 17).number_format, "yyyy-mm-dd")
                 self.assertEqual(sheet.cell(4, 15).value, 6)
                 self.assertEqual(sheet.cell(4, 17).value, -11)
                 self.assertEqual(sheet.cell(4, 17).number_format, "#,##0.##;[Red]-#,##0.##;0")

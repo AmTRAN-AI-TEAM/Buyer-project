@@ -31,6 +31,7 @@ RAKEN_CTB_OUTPUT_NAME = "CTB.xlsx"
 RAKEN_CTB_ETA_OUTPUT_NAME = "ETA.xlsx"
 _VENDOR_CODE_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+$")
 _QUANTITY_NUMBER_FORMAT = "#,##0.##;[Red]-#,##0.##;0"
+_DATE_NUMBER_FORMAT = "yyyy-mm-dd"
 _MISSING_MOQ_MESSAGE = "缺少MOQ資訊，不進行排程"
 _DEMAND_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FF99FFCC")
 _BALANCE_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FFFFFF00")
@@ -1150,6 +1151,8 @@ def generate_raken_ctb(
 
         _apply_quantity_formats(target_ws, layout, source_ws.max_row)
         _apply_ctb_row_fills(target_ws, rows, layout)
+        for col in period_columns:
+            target_ws.cell(layout.date_row, col).number_format = _DATE_NUMBER_FORMAT
 
         # Mark each Balance summary and the transition from a Balance row to
         # the next Demand block across the full CTB width.
