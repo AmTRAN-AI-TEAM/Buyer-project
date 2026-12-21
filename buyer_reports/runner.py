@@ -2620,8 +2620,8 @@ def run_raken_direct_ctb_report(
         log(f"  CTB 來源        ：{info['source'].name}")
         log("  Vendor Code 規則：英數混合；純數字不列入提前天數選單")
         log("  ETA 規則        ：只有 ETA、有效 Vendor Code、OPO > 0 且 MOQ 為正數的列可新增 ETA")
-        log("  MOQ 規則        ：同料號以可排供應商中最大的 MOQ 向上取整；缺值列標註紅字且不排程")
-        log("  不足量分配      ：按 MOQ 整批數依 OPO 比例分配；多補數量會延續到後續期間")
+        log("  MOQ 規則        ：同料號使用可排供應商中最大的 MOQ；缺值列標註紅字且不排程")
+        log("  不足量分配      ：先按各 ETA 列 OPO 比例分配，再補至各自有效 MOQ 倍數；多補數量會延續到後續期間")
         log(
             f"  輸出            ：{info['groups']} 個 Balance 群組，"
             f"Demand {info['demand_rows']} 列，ETA {info['eta_rows']} 列，"

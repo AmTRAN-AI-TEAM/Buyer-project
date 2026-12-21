@@ -11,14 +11,13 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import re
-from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Border, Font, Side
+from openpyxl.styles import Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import column_index_from_string
 
@@ -33,6 +32,9 @@ RAKEN_CTB_ETA_OUTPUT_NAME = "ETA.xlsx"
 _VENDOR_CODE_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+$")
 _QUANTITY_NUMBER_FORMAT = "#,##0.##;[Red]-#,##0.##;0"
 _MISSING_MOQ_MESSAGE = "缺少MOQ資訊，不進行排程"
+_DEMAND_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FF99FFCC")
+_BALANCE_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FFFFFF00")
+_BALANCE_QUANTITY_FILL = PatternFill(fill_type="solid", fgColor="FFFAC090")
 
 
 def _text(value: Any) -> str:
@@ -107,6 +109,14 @@ def _find_header_column(headers: Sequence[Any], aliases: Sequence[str]) -> int |
     return None
 
 
+def _find_exact_header_column(headers: Sequence[Any], header: str) -> int | None:
+    key = _header_key(header)
+    for index, value in enumerate(headers, start=1):
+        if _header_key(value) == key:
+            return index
+    return None
+
+
 def _row_type(value: Any) -> str:
     text = _text(value).casefold()
     if text.startswith("avtc demand") or text.startswith("demand"):
@@ -125,6 +135,7 @@ class RakenCtbLayout:
     date_row: int
     part_col: int
     vendor_col: int
+    rate_col: int
     opo_col: int
     row_type_col: int
     period_columns: tuple[int, ...]
@@ -152,23 +163,30 @@ class _RakenGroup:
 
 
 def _find_layout(ws) -> RakenCtbLayout | None:
-    header_row = None
-    part_col = vendor_col = opo_col = row_type_col = moq_col = None
-    header_values = list(
-        ws.iter_rows(min_row=1, max_row=min(ws.max_row, 12), values_only=True)
+    header_rows = list(
+        ws.iter_rows(
+            min_row=1,
+            max_row=min(ws.max_row, 12),
+            max_col=ws.max_column,
+            values_only=False,
+        )
     )
-    for row_number, row_values in enumerate(header_values, start=1):
-        headers = list(row_values)
-        candidate_part = _find_header_column(headers, ("Part No", "Item", "ITEM", "料号"))
+    header_row = None
+    part_col = vendor_col = rate_col = opo_col = row_type_col = moq_col = None
+    for row_number, row_cells in enumerate(header_rows, start=1):
+        headers = [cell.value for cell in row_cells]
+        candidate_part = _find_header_column(headers, ("Part No", "Item", "料号"))
         candidate_vendor = _find_header_column(headers, ("Vendor Code", "Vender Code"))
+        candidate_rate = _find_exact_header_column(headers, "Rate")
         candidate_opo = _find_header_column(headers, ("OPO", "Open PO"))
         candidate_moq = _find_header_column(headers, ("MOQ", "Minimum Order Quantity"))
-        candidate_type = _find_header_column(headers, ("Row Type", "进料时间", "demand"))
-        if candidate_part and candidate_vendor and candidate_opo and candidate_type:
+        candidate_type = _find_exact_header_column(headers, "ETA")
+        if all((candidate_part, candidate_vendor, candidate_rate, candidate_opo, candidate_moq, candidate_type)):
             header_row = row_number
-            part_col, vendor_col, opo_col, row_type_col, moq_col = (
+            part_col, vendor_col, rate_col, opo_col, row_type_col, moq_col = (
                 candidate_part,
                 candidate_vendor,
+                candidate_rate,
                 candidate_opo,
                 candidate_type,
                 candidate_moq,
@@ -179,15 +197,17 @@ def _find_layout(ws) -> RakenCtbLayout | None:
 
     date_row = None
     best_dates: list[int] = []
-    for row_number, row_values in enumerate(header_values, start=1):
+    for row_number in range(header_row, 0, -1):
+        row_cells = header_rows[row_number - 1]
         date_columns = [
-            col
-            for col, value in enumerate(row_values, start=1)
-            if _excel_date(value) is not None
+            cell.column
+            for cell in row_cells
+            if getattr(cell, "is_date", False) and _excel_date(cell.value) is not None
         ]
-        if len(date_columns) > len(best_dates):
+        if len(date_columns) > 5:
             date_row, best_dates = row_number, date_columns
-    if date_row is None or len(best_dates) < 3:
+            break
+    if date_row is None:
         return None
     # Keep the actual columns instead of assuming they are contiguous.  The
     # Merry workbook intentionally has a blank P column before its periods.
@@ -197,11 +217,51 @@ def _find_layout(ws) -> RakenCtbLayout | None:
         date_row=date_row,
         part_col=part_col,
         vendor_col=vendor_col,
+        rate_col=rate_col,
         opo_col=opo_col,
         row_type_col=row_type_col,
         period_columns=tuple(best_dates),
         moq_col=moq_col,
     )
+
+
+def _raken_ctb_header_error(ws) -> str:
+    """Explain which required RAKEN CTB title is absent from its header row."""
+    best_headers: list[Any] = []
+    best_score = -1
+    for row_cells in ws.iter_rows(
+        min_row=1,
+        max_row=min(ws.max_row, 12),
+        max_col=ws.max_column,
+        values_only=False,
+    ):
+        headers = [cell.value for cell in row_cells]
+        present = (
+            _find_header_column(headers, ("Part No", "Item", "料号")) is not None,
+            _find_header_column(headers, ("Vendor Code", "Vender Code")) is not None,
+            _find_exact_header_column(headers, "Rate") is not None,
+            _find_header_column(headers, ("OPO", "Open PO")) is not None,
+            _find_header_column(headers, ("MOQ", "Minimum Order Quantity")) is not None,
+            _find_exact_header_column(headers, "ETA") is not None,
+        )
+        score = sum(present)
+        if score > best_score:
+            best_score, best_headers = score, headers
+
+    missing = []
+    if _find_header_column(best_headers, ("Part No", "Item", "料号")) is None:
+        missing.append("Part No")
+    if _find_header_column(best_headers, ("Vendor Code", "Vender Code")) is None:
+        missing.append("Vendor Code")
+    if _find_exact_header_column(best_headers, "Rate") is None:
+        missing.append("Rate")
+    if _find_header_column(best_headers, ("OPO", "Open PO")) is None:
+        missing.append("OPO／Open PO")
+    if _find_header_column(best_headers, ("MOQ", "Minimum Order Quantity")) is None:
+        missing.append("MOQ")
+    if _find_exact_header_column(best_headers, "ETA") is None:
+        missing.append("ETA 標題（需完全命名為 ETA）")
+    return f"缺少必要欄位：{'、'.join(missing)}" if missing else ""
 
 
 def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
@@ -218,13 +278,36 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
         )
         if sheet_name is None:
             raise ValueError(f"{path.name} 內找不到 {RAKEN_CTB_SHEET} 工作表")
-        layout = _find_layout(wb[sheet_name])
+        ws = wb[sheet_name]
+        layout = _find_layout(ws)
         if layout is None:
+            header_error = _raken_ctb_header_error(ws)
+            if header_error:
+                raise ValueError(f"{path.name} 的 CTB {header_error}，無法開始排程")
             raise ValueError(
-                f"{path.name} 的 CTB 無法辨識 Part No、Vendor Code、OPO、列類型與日期期間"
+                f"{path.name} 的 CTB 找不到至少 6 個 Excel 日期格式的日期；General 格式或手動輸入文字不計入"
             )
-        if layout.moq_col is None:
-            raise ValueError(f"{path.name} 的 CTB 缺少 MOQ 欄位，無法開始排程")
+        missing_part_rows = []
+        for row_number, values in enumerate(
+            ws.iter_rows(
+                min_row=layout.header_row + 1,
+                max_row=ws.max_row,
+                max_col=max(layout.part_col, layout.row_type_col),
+                values_only=True,
+            ),
+            start=layout.header_row + 1,
+        ):
+            row_type = _row_type(values[layout.row_type_col - 1])
+            if row_type in {"demand", "eta"} and not _text(values[layout.part_col - 1]):
+                missing_part_rows.append(row_number)
+                if len(missing_part_rows) >= 10:
+                    break
+        if missing_part_rows:
+            rows_text = ", ".join(str(row) for row in missing_part_rows)
+            suffix = "等" if len(missing_part_rows) == 10 else ""
+            raise ValueError(
+                f"{path.name} 的 CTB 第 {rows_text} 列缺少 Part No，無法正確配對 Demand/ETA/Balance{suffix}"
+            )
         return layout
     finally:
         wb.close()
@@ -232,22 +315,21 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
 
 def find_raken_ctb_workbook(input_dir: Path) -> Path:
     candidates = []
-    missing_moq_errors: list[str] = []
+    validation_errors: list[str] = []
     for path in input_dir.glob("*.xlsx"):
         if path.name.startswith("~$"):
             continue
         try:
             read_raken_ctb_layout(path)
         except Exception as exc:
-            if "缺少 MOQ 欄位" in str(exc):
-                missing_moq_errors.append(str(exc))
+            validation_errors.append(str(exc))
             continue
         candidates.append(path)
     if not candidates:
-        if missing_moq_errors:
-            raise ValueError("；".join(missing_moq_errors))
+        if validation_errors:
+            raise ValueError("；".join(validation_errors))
         raise ValueError(
-            f"找不到 RAKEN CTB 原檔：{input_dir} 內需有包含 CTB、Vendor Code、OPO、MOQ 與日期期間的 .xlsx"
+            f"找不到 RAKEN CTB 原檔：{input_dir} 內需有包含 Part No、Vendor Code、Rate、OPO／Open PO、MOQ、ETA 標題與日期期間的 .xlsx"
         )
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
@@ -441,14 +523,30 @@ def _groups(rows: Sequence[_RakenRow]) -> list[_RakenGroup]:
     result: list[_RakenGroup] = []
     segment: list[_RakenRow] = []
     assigned_parts: set[str] = set()
+    segment_has_material_balances = False
     for item in rows:
         if item.row_type == "balance":
             label_key = _key(item.part)
             if "ttl" in label_key or "ttl" in _key(item.row_label):
-                # Balance TTL is a summary row.  It terminates the current
-                # block but must never be scheduled as a separate part.
+                # A TTL row is a summary. When it is the only Balance in the
+                # current block, it represents the combined Demand/ETA rows
+                # (including alternate part numbers) and must be scheduled as
+                # one aggregate. Existing material Balance groups already
+                # cover their segment and prevent duplicate scheduling here.
+                if not segment_has_material_balances:
+                    demand_rows = [row for row in segment if row.row_type == "demand"]
+                    eta_rows = [row for row in segment if row.row_type == "eta"]
+                    if demand_rows or eta_rows:
+                        result.append(
+                            _RakenGroup(
+                                balance=item,
+                                demand_rows=demand_rows,
+                                eta_rows=eta_rows,
+                            )
+                        )
                 assigned_parts = set()
                 segment = []
+                segment_has_material_balances = False
                 continue
             if not item.part and not segment:
                 continue  # Empty summary rows are not targets.
@@ -456,6 +554,20 @@ def _groups(rows: Sequence[_RakenRow]) -> list[_RakenGroup]:
                 row for row in segment
                 if _balance_matches(item.part, row.part)
             ]
+            balance_text = _text(item.part)
+            fragment = re.search(r"[（(]([^）)]+)[）)]", balance_text)
+            balance_key = _key(fragment.group(1) if fragment else balance_text)
+            exact_matches = [row for row in matching if _key(row.part) == balance_key]
+            ambiguous_part_match = False
+            if exact_matches:
+                matching = exact_matches
+            else:
+                matching_part_keys = {_key(row.part) for row in matching if _key(row.part)}
+                if len(matching_part_keys) > 1:
+                    # A truncated Balance label must not accidentally join
+                    # two distinct full Part No values.
+                    matching = []
+                    ambiguous_part_match = True
             if not matching:
                 # Some RAKEN Balance labels contain a supplier name or another
                 # note instead of a Part No.  If the label cannot identify a
@@ -465,9 +577,8 @@ def _groups(rows: Sequence[_RakenRow]) -> list[_RakenGroup]:
                     row_key = _key(row.part)
                     if row_key and row_key not in part_keys:
                         part_keys.append(row_key)
-                fallback_key = next(
-                    (row_key for row_key in part_keys if row_key not in assigned_parts),
-                    None,
+                fallback_key = None if ambiguous_part_match else next(
+                    (row_key for row_key in part_keys if row_key not in assigned_parts), None
                 )
                 if fallback_key:
                     matching = [row for row in segment if _key(row.part) == fallback_key]
@@ -480,27 +591,14 @@ def _groups(rows: Sequence[_RakenRow]) -> list[_RakenGroup]:
                     )
                 )
                 assigned_parts.update(_key(row.part) for row in matching if _key(row.part))
+                segment_has_material_balances = True
             else:
                 assigned_parts = set()
                 segment = []
+                segment_has_material_balances = False
             continue
         segment.append(item)
     return result
-
-
-def _vendor_allocation(total: float, rows: Sequence[_RakenRow]) -> dict[str, float]:
-    opo_by_vendor: dict[str, float] = defaultdict(float)
-    for row in rows:
-        if row.vendor_code and row.opo is not None and row.opo > 0:
-            opo_by_vendor[row.vendor_code.casefold()] += row.opo
-    total_opo = sum(opo_by_vendor.values())
-    if total <= 0 or total_opo <= 0:
-        return {}
-    allocations = {
-        code: total * opo / total_opo
-        for code, opo in opo_by_vendor.items()
-    }
-    return allocations
 
 
 def _round_allocations(values: Mapping[Any, float], total: float) -> dict[Any, int]:
@@ -594,28 +692,32 @@ def _schedule_group(
         row.row: row.opo for row in eligible
         if row.opo is not None and row.opo > 0
     }
-    group_moq = max(
-        int(Decimal(str(row.moq)).to_integral_value(rounding=ROUND_CEILING))
-        for row in eligible
-        if row.moq is not None
-    )
+    effective_moq_by_part: dict[str, int] = {}
+    for row in eligible:
+        part_key = _key(row.part)
+        row_moq = int(Decimal(str(row.moq)).to_integral_value(rounding=ROUND_CEILING))
+        effective_moq_by_part[part_key] = max(
+            effective_moq_by_part.get(part_key, 0), row_moq
+        )
     for period_index in range(len(periods)):
         effective_balance = baseline[period_index] + sum(generated[: period_index + 1])
         if effective_balance >= 0:
             continue
         shortage = -effective_balance
-        rounded_shortage = _round_up_to_multiple(shortage, group_moq)
-        moq_lots = rounded_shortage // group_moq if group_moq else 0
-        vendor_lot_allocations = _round_allocations(
-            _vendor_allocation(moq_lots, eligible), moq_lots
+        proportional_allocations = _round_allocations(
+            row_opo,
+            _round_quantity(shortage),
         )
-        if not vendor_lot_allocations:
+        if not proportional_allocations:
             warnings.append(f"{group.balance.row} 列沒有 OPO > 0 的有效 Vendor Code，無法分配不足量")
             break
-        for vendor_key, lot_count in vendor_lot_allocations.items():
-            if lot_count <= 0:
+        for row_number, proportional_quantity in proportional_allocations.items():
+            if proportional_quantity <= 0:
                 continue
-            vendor_rows = [row for row in eligible if row.vendor_code.casefold() == vendor_key]
+            row = next((item for item in eligible if item.row == row_number), None)
+            if row is None:
+                continue
+            vendor_key = row.vendor_code.casefold()
             days = int(lead_days.get(vendor_key, 15))
             target_date = periods[period_index].start
             if target_date is not None:
@@ -625,17 +727,15 @@ def _schedule_group(
                 continue
             if target_index > period_index:
                 warnings.append(
-                    f"{group.balance.row} 列 Vendor Code {vendor_rows[0].vendor_code} "
+                    f"{group.balance.row} 列 Vendor Code {row.vendor_code} "
                     "提前天數無法補足目前期間，已排入最早可用期間"
                 )
-            row_lot_allocations = _round_allocations(
-                {row.row: row_opo[row.row] or 0 for row in vendor_rows},
-                lot_count,
+            row_quantity = _round_up_to_multiple(
+                proportional_quantity,
+                effective_moq_by_part[_key(row.part)],
             )
-            for row_number, row_lots in row_lot_allocations.items():
-                row_quantity = row_lots * group_moq
-                schedules[row_number][target_index] += row_quantity
-                generated[target_index] += row_quantity
+            schedules[row_number][target_index] += row_quantity
+            generated[target_index] += row_quantity
     return schedules, warnings
 
 
@@ -654,6 +754,25 @@ def _apply_quantity_formats(ws, layout: RakenCtbLayout, last_row: int) -> None:
                 and cell.value < 0
             ):
                 cell.font = Font(color="FFFF0000")
+
+
+def _apply_ctb_row_fills(ws, rows: Sequence[_RakenRow], layout: RakenCtbLayout) -> None:
+    """Apply the demand/Balance fills used by the RAKEN CTB template."""
+    for row in rows:
+        label_cell = ws.cell(row.row, layout.row_type_col)
+        if row.row_type == "demand":
+            label_cell.fill = _DEMAND_LABEL_FILL
+            continue
+        if row.row_type != "balance":
+            continue
+
+        label_cell.fill = _BALANCE_LABEL_FILL
+        for col in layout.period_columns:
+            cell = ws.cell(row.row, col)
+            if isinstance(cell.value, (int, float)) or (
+                isinstance(cell.value, str) and cell.value.startswith("=")
+            ):
+                cell.fill = _BALANCE_QUANTITY_FILL
 
 
 def _write_period_values(
@@ -758,6 +877,25 @@ def _is_ttl_balance(row: _RakenRow) -> bool:
     return "ttl" in _key(row.row_label) or "ttl" in _key(row.part)
 
 
+def _apply_balance_borders(ws, rows: Sequence[_RakenRow], last_col: int) -> None:
+    """Separate Balance summaries and the next Demand block with a medium line."""
+    medium_side = Side(style="medium", color="000000")
+    for index, row in enumerate(rows):
+        if row.row_type != "balance":
+            continue
+        next_row = rows[index + 1] if index + 1 < len(rows) else None
+        next_is_demand = next_row is not None and next_row.row_type == "demand"
+
+        if not _is_ttl_balance(row) and not next_is_demand:
+            continue
+        for col in range(1, last_col + 1):
+            ws.cell(row.row, col).border = Border(bottom=medium_side)
+
+        if next_is_demand:
+            for col in range(1, last_col + 1):
+                ws.cell(next_row.row, col).border = Border(top=medium_side)
+
+
 def _sum_rows_expression(row_numbers: Sequence[int], col: int) -> str:
     references = [f"{get_column_letter(col)}{row}" for row in row_numbers]
     if not references:
@@ -793,23 +931,21 @@ def _read_balance_formulas(
                     formulas[(row_number, col)] = value
 
     group_by_balance = {group.balance.row: group for group in groups}
-    for row in rows:
-        if row.row_type != "balance" or _is_ttl_balance(row):
-            continue
-        group = group_by_balance.get(row.row)
+    for group in groups:
+        row = group.balance
         for index, col in enumerate(period_columns):
             if (row.row, col) in formulas:
                 continue
-            eta_rows = [item.row for item in group.eta_rows] if group else []
+            eta_rows = [item.row for item in group.eta_rows]
             if index == 0:
                 old_eta = sum(
                     item.values[index]
                     for item in group.eta_rows
-                ) if group else 0.0
+                )
                 initial_balance = row.values[index] - old_eta
                 formula = f"={clean_number(initial_balance)}+{_sum_rows_expression(eta_rows, col)}"
             else:
-                demand_rows = [item.row for item in group.demand_rows] if group else []
+                demand_rows = [item.row for item in group.demand_rows]
                 previous = f"{get_column_letter(period_columns[index - 1])}{row.row}"
                 formula = (
                     f"={previous}+{_sum_rows_expression(eta_rows, col)}"
@@ -817,19 +953,20 @@ def _read_balance_formulas(
                 )
             formulas[(row.row, col)] = formula
 
-    # Balance TTL formulas are preserved when available.  For templates that
-    # contain a static total row, use the associated material Balance rows so
-    # edits to ETA quantities still flow through to the summary.
+    # A TTL row that is only a section summary (and has no matching aggregate
+    # block) is calculated from the material Balance rows in that section.
+    # TTL rows paired with aggregate Demand/ETA rows were handled above.
     section_balances: list[int] = []
     for row in rows:
         if row.row_type != "balance":
             continue
         if _is_ttl_balance(row):
-            for col in period_columns:
-                if (row.row, col) not in formulas:
-                    formulas[(row.row, col)] = (
-                        f"={_sum_rows_expression(section_balances, col)}"
-                    )
+            if row.row not in group_by_balance:
+                for col in period_columns:
+                    if (row.row, col) not in formulas:
+                        formulas[(row.row, col)] = (
+                            f"={_sum_rows_expression(section_balances, col)}"
+                        )
             section_balances = []
         elif row.row in group_by_balance:
             section_balances.append(row.row)
@@ -911,7 +1048,14 @@ def generate_raken_ctb(
         rows = _read_rows(source_ws, layout, periods)
         period_columns = [period.source_col for period in periods]
         copy_last_col = max(
-            period_columns + [layout.row_type_col, layout.opo_col]
+            period_columns
+            + [
+                layout.part_col,
+                layout.vendor_col,
+                layout.rate_col,
+                layout.row_type_col,
+                layout.opo_col,
+            ]
             + ([layout.moq_col] if layout.moq_col else [])
         )
         values_by_cell: dict[tuple[int, int], Any] = {}
@@ -957,7 +1101,10 @@ def generate_raken_ctb(
         missing_moq_rows = {
             row.row
             for row in rows
-            if row.row_type == "eta" and (row.moq is None or row.moq <= 0)
+            if row.row_type == "eta"
+            and row.opo is not None
+            and row.opo > 0
+            and (row.moq is None or row.moq <= 0)
         }
         if missing_moq_rows:
             warnings.append(
@@ -1002,17 +1149,11 @@ def generate_raken_ctb(
                     warning_cell.font = Font(color="FFFF0000")
 
         _apply_quantity_formats(target_ws, layout, source_ws.max_row)
+        _apply_ctb_row_fills(target_ws, rows, layout)
 
-        balance_border = Border(bottom=Side(style="medium", color="000000"))
-
-        # Balance TTL is the actual section boundary. Keep individual material
-        # Balance rows unruled, and extend the source's medium bottom rule
-        # across the full CTB width only for each TTL summary row.
-        for row in rows:
-            if row.row_type != "balance" or not _is_ttl_balance(row):
-                continue
-            for col in range(1, copy_last_col + 1):
-                target_ws.cell(row.row, col).border = balance_border
+        # Mark each Balance summary and the transition from a Balance row to
+        # the next Demand block across the full CTB width.
+        _apply_balance_borders(target_ws, rows, copy_last_col)
 
         # Direct RAKEN CTB output is self-contained: copy only the actual CTB
         # area, materialize period values, and omit the workbook's unrelated

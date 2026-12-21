@@ -158,7 +158,7 @@ def _check_raken_ctb(folder: Path) -> SourceCheck:
         "raken-ctb",
         "RAKEN CTB 原檔",
         "ok",
-        f"已辨識 CTB 工作表與 Vendor Code/OPO/MOQ/日期期間：{path.name}",
+        f"已辨識 CTB 工作表與 Part No/Vendor Code/Rate/OPO 或 Open PO/MOQ/ETA 標題/日期期間：{path.name}",
         (path,),
     )
 

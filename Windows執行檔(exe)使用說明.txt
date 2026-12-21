@@ -43,10 +43,10 @@ CTB：
 4. AVTC open po 可用 Item 或 Part No. 搭配 Supplier Site 或 Trading Vendor 對應料號與 Supplier site，
    並讀取 Quantity Due 或 Qty UnRCV、Need By Date；Supplier 欄位可使用 Supplier 或 Shipping Site Code，
    產出 ETA / PO Remain 列。
-5. RAKEN CTB 使用輸入檔的 Vendor Code、OPO／Open PO 與 MOQ；來源 CTB 必須有 MOQ 欄位。只有 ETA、有效 Vendor Code、OPO > 0 且 MOQ 為正數的列可新增 ETA；MOQ 空白或非正數時，該列不排程，並在首個日期欄以紅字顯示「缺少MOQ資訊，不進行排程」。
+5. RAKEN CTB 來源必須有 Part No、Vendor Code、Rate、OPO／Open PO、MOQ 與 ETA 標題；列類型標題需完全命名為 ETA。日期從 Vendor Code 標題列（含）往上找，取第一列超過 5 個 Excel 日期格式日期；General 格式與手動輸入文字不計。Demand／ETA 明細列需有 Part No。只有 OPO > 0、有效 Vendor Code 且 MOQ 為正數的 ETA 列可新增 ETA；OPO 空白或 0 的列不排程，MOQ 空白或非正數時也不排程，並在首個日期欄以紅字顯示「缺少MOQ資訊，不進行排程」。
 6. AVTC CTB 的 D 欄 key 由 C 欄 Part No + E 欄 Code 組成；E 欄 Code 來自 open po 的 Supplier Site。
 7. RAKEN CTB 會保留輸入 CTB 的表頭、列順序與實際日期欄，輸出獨立的 CTB 工作表；不讀取 RAKEN DPS_PP 的 reference、demand、PO 或 shortage 檔案。
-8. RAKEN CTB 會依 Part No 分組 Demand／ETA／Balance；不足量向上取整至該料號可排供應商中最大的 MOQ，再以 MOQ 整批數按各 Vendor Code 的 OPO 比例分配，因此每列新增 ETA 都是該料號最大 MOQ 的倍數；並依 Vendor Code 設定的提前天數往前排程，多補的數量會抵扣後續期間不足量。純數字 Vendor Code 不列入選單。
+8. RAKEN CTB 會依 Part No 分組 Demand／ETA／Balance；同料號有多個供應商時使用較大的 MOQ。不足量先按各 ETA 列的 OPO 比例拆分，再將各自數量補至該料號有效供應商的最大 MOQ 倍數；Balance(TTL) 可作為區塊內多個料號共用的 Balance。程式依 Vendor Code 設定的提前天數往前排程，多補數量會抵扣後續期間不足量。純數字 Vendor Code 不列入選單。
 9. RAKEN CTB 的 Balance 會以輸入值為基準，將新增 ETA 累計量直接寫回數值；AVTC CTB 的 Balance row 才使用 Excel 公式連動重算。
 10. AVTC CTB 會要求檔名含 CTB、且至少有一個 sheet 名稱含 CTB；程式會自動辨識日期期間、類別與 Demand/ETA/Other/Balance 核心結構，不要求固定欄位位置，並沿用輸入 CTB 的表頭、日期欄、列順序與格式。若沒有符合條件的原始 CTB 檔案，會在輸入檢查畫面顯示原因並禁止執行。
 11. CTB 主表的 OVER SHORTAGE 與 Balance 期間欄、輔助頁 over shortage 的 Over Shortage 欄若為負數，會以紅色字體顯示。
@@ -179,7 +179,7 @@ RAKEN CTB ETA Vendor Code 設定：
 3. [vendor_code_new] 是新偵測區；同一 Vendor Code 只顯示一次，所有同 Code ETA 列共用設定。
 4. 只有 ETA、有效 Vendor Code、OPO > 0 且 MOQ 為正數的列會建立選單；純數字或空白 Vendor Code、OPO 空白或 0、以及 MOQ 空白或非正數的列不會新增 ETA。
 5. [supplier_by_vendor_code] 是 Supplier 顯示欄位；[note_by_vendor_code] 是備註欄位，預設空白。
-6. RAKEN CTB 的不足量先按同料號最大的 MOQ 向上取整，再以 MOQ 整批數按各 Vendor Code 的 OPO 比例分配及提前天數往前排程；每列 ETA 都是最大 MOQ 的倍數，超過當期不足量的 ETA 會計入後續期間。
+6. RAKEN CTB 的不足量先按各 ETA 列的 OPO 比例拆分，再將每列數量補至同料號可排供應商中最大的 MOQ 倍數；Balance(TTL) 可分配給區塊內多個料號。ETA 依 Vendor Code 提前天數往前排程，超過當期不足量的數量會計入後續期間。
 7. 設定完成後按「確定並開始執行」，修改會保存到設定檔並套用到當次 CTB。
 8. 主介面的 ETA 設定頁可用 Vendor Code、Supplier、備註篩選；可收合欄位標題顯示為「Vender code」。新偵測且尚未完成設定的 Vendor Code 只會在狀態欄顯示紅底，完成套用後恢復一般底色。
 
@@ -190,7 +190,7 @@ RAKEN CTB ETA Vendor Code 設定：
 1. 找不到 DPS、PP 或 CTB 來源檔
    請確認檔案已放在對應的 input/AVTC/DPS_PP、input/RAKEN/DPS_PP 或 CTB 子資料夾；DPS 檔名包含 DPS、PP 檔名包含 PP。
    AVTC 若要產 CTB，該客戶資料夾需另外有 BOM1、open po、over shortage 工作表；open po 可使用 Item / Quantity Due / Supplier Site / Supplier，
-   或對應的 Part No. / Qty UnRCV / Trading Vendor / Shipping Site Code 欄位名稱。RAKEN CTB 需放入可辨識 Part No、Vendor Code、OPO／Open PO、MOQ、Demand／ETA／Balance 與日期期間的 CTB 原檔；MOQ 欄位必須存在，但儲存格可留白。
+   或對應的 Part No. / Qty UnRCV / Trading Vendor / Shipping Site Code 欄位名稱。RAKEN CTB 必須包含 Part No、Vendor Code、Rate、OPO／Open PO、MOQ 與 ETA 標題；日期列需符合 Excel 日期格式規則，MOQ 欄位必須存在但個別儲存格可留白。
    若完全沒有該客戶所需的 CTB 來源，工具只會產出 DPS、PP、DPS+PP，不會嘗試產 CTB；若只有部分 CTB 來源，CTB 會略過並在 log 中顯示原因。
 
 2. Windows 顯示「無法訪問指定設備、路徑或文件」
