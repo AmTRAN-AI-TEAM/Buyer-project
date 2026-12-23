@@ -36,6 +36,11 @@ _MISSING_MOQ_MESSAGE = "缺少MOQ資訊，不進行排程"
 _DEMAND_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FF99FFCC")
 _BALANCE_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FFFFFF00")
 _BALANCE_QUANTITY_FILL = PatternFill(fill_type="solid", fgColor="FFFAC090")
+_ROW_TYPE_PATTERNS = {
+    "demand": re.compile(r"(?<![a-z])demand(?![a-z])"),
+    "eta": re.compile(r"(?<![a-z])eta(?![a-z])"),
+    "balance": re.compile(r"(?<![a-z])balance(?![a-z])"),
+}
 
 
 def _text(value: Any) -> str:
@@ -120,13 +125,18 @@ def _find_exact_header_column(headers: Sequence[Any], header: str) -> int | None
 
 def _row_type(value: Any) -> str:
     text = _text(value).casefold()
-    if text.startswith("avtc demand") or text.startswith("demand"):
-        return "demand"
-    if text.startswith("eta"):
-        return "eta"
-    if text.startswith("balance"):
-        return "balance"
-    return ""
+    # Supplier names may appear before or after ETA (for example,
+    # "丰达兴ETA" or "ETA鼎泰"). Match the category anywhere while requiring
+    # English word boundaries so unrelated words such as "beta" do not match
+    # ETA. CJK text and digits may sit next to a category label (Balance1).
+    matches = [
+        row_type
+        for row_type, pattern in _ROW_TYPE_PATTERNS.items()
+        if pattern.search(text)
+    ]
+    # A label containing multiple category keywords is ambiguous. Leave it
+    # unclassified rather than silently assigning it to the wrong row type.
+    return matches[0] if len(matches) == 1 else ""
 
 
 @dataclass(frozen=True)
