@@ -422,8 +422,8 @@ class RakenCtbTests(unittest.TestCase):
             finally:
                 result.close()
 
-    def test_missing_moq_is_not_marked_when_opo_is_blank_or_zero(self) -> None:
-        """確認 OPO 空白或為零時，缺少 MOQ 不會顯示排程提示。"""
+    def test_blank_or_zero_opo_with_negative_balance_marks_no_eligible_eta(self) -> None:
+        """確認 OPO 空白或為零不會標成缺 MOQ，但短缺時會標示無有效 ETA。"""
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "raken.xlsx"
             output = Path(temp_dir) / "CTB.xlsx"
@@ -456,7 +456,7 @@ class RakenCtbTests(unittest.TestCase):
             result = load_workbook(output, data_only=True, read_only=True)
             try:
                 sheet = result["CTB"]
-                self.assertIsNone(sheet.cell(4, 17).value)
+                self.assertEqual(sheet.cell(4, 17).value, "無有效ETA，不排程")
                 self.assertIsNone(sheet.cell(5, 17).value)
             finally:
                 result.close()
