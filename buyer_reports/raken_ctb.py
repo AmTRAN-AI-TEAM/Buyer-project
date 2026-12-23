@@ -29,10 +29,16 @@ from .eta import EtaReportRow, write_eta_report
 RAKEN_CTB_SHEET = "CTB"
 RAKEN_CTB_OUTPUT_NAME = "CTB.xlsx"
 RAKEN_CTB_ETA_OUTPUT_NAME = "ETA.xlsx"
-_VENDOR_CODE_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+$")
+_VENDOR_CODE_RE = re.compile(
+    r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$"
+)
 _QUANTITY_NUMBER_FORMAT = "#,##0.##;[Red]-#,##0.##;0"
 _DATE_NUMBER_FORMAT = "yyyy-mm-dd"
 _MISSING_MOQ_MESSAGE = "缺少MOQ資訊，不進行排程"
+_INVALID_VENDOR_CODE_MESSAGE = "Vendor Code不符，不排程"
+_INVALID_VENDOR_AND_MOQ_MESSAGE = "Vendor Code、MOQ不符，不排程"
+_UNMATCHED_ETA_MESSAGE = "無對應Demand/Balance，不排程"
+_NO_ELIGIBLE_ETA_MESSAGE = "無有效ETA，不排程"
 _DEMAND_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FF99FFCC")
 _BALANCE_LABEL_FILL = PatternFill(fill_type="solid", fgColor="FFFFFF00")
 _BALANCE_QUANTITY_FILL = PatternFill(fill_type="solid", fgColor="FFFAC090")
@@ -80,7 +86,7 @@ def normalize_vendor_code(value: Any) -> str:
     """Return a valid mixed alphanumeric Vendor Code, or ``""``.
 
     Pure numeric values such as ``349`` are material/vendor sequence numbers,
-    not the selectable RAKEN vendor key.
+    not the selectable RAKEN vendor key. Internal single hyphens are allowed.
     """
     text = _text(value)
     if not text or not _VENDOR_CODE_RE.fullmatch(text):
@@ -123,17 +129,21 @@ def _find_exact_header_column(headers: Sequence[Any], header: str) -> int | None
     return None
 
 
-def _row_type(value: Any) -> str:
+def _row_type_candidates(value: Any) -> list[str]:
     text = _text(value).casefold()
     # Supplier names may appear before or after ETA (for example,
     # "丰达兴ETA" or "ETA鼎泰"). Match the category anywhere while requiring
     # English word boundaries so unrelated words such as "beta" do not match
     # ETA. CJK text and digits may sit next to a category label (Balance1).
-    matches = [
+    return [
         row_type
         for row_type, pattern in _ROW_TYPE_PATTERNS.items()
         if pattern.search(text)
     ]
+
+
+def _row_type(value: Any) -> str:
+    matches = _row_type_candidates(value)
     # A label containing multiple category keywords is ambiguous. Leave it
     # unclassified rather than silently assigning it to the wrong row type.
     return matches[0] if len(matches) == 1 else ""
@@ -298,6 +308,7 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
             raise ValueError(
                 f"{path.name} 的 CTB 找不到至少 6 個 Excel 日期格式的日期；General 格式或手動輸入文字不計入"
             )
+        ambiguous_type_rows = []
         missing_part_rows = []
         for row_number, values in enumerate(
             ws.iter_rows(
@@ -308,11 +319,23 @@ def read_raken_ctb_layout(path: Path) -> RakenCtbLayout:
             ),
             start=layout.header_row + 1,
         ):
-            row_type = _row_type(values[layout.row_type_col - 1])
-            if row_type in {"demand", "eta"} and not _text(values[layout.part_col - 1]):
-                missing_part_rows.append(row_number)
-                if len(missing_part_rows) >= 10:
+            raw_type = values[layout.row_type_col - 1]
+            row_types = _row_type_candidates(raw_type)
+            if len(row_types) > 1:
+                if len(ambiguous_type_rows) < 10:
+                    ambiguous_type_rows.append(row_number)
+                if len(ambiguous_type_rows) >= 10:
                     break
+            row_type = row_types[0] if len(row_types) == 1 else ""
+            if row_type in {"demand", "eta"} and not _text(values[layout.part_col - 1]):
+                if len(missing_part_rows) < 10:
+                    missing_part_rows.append(row_number)
+        if ambiguous_type_rows:
+            rows_text = ", ".join(str(row) for row in ambiguous_type_rows)
+            suffix = "等" if len(ambiguous_type_rows) == 10 else ""
+            raise ValueError(
+                f"{path.name} 的 CTB 第 {rows_text} 列同時含有多種 Demand/ETA/Balance 標籤，無法判斷列類型{suffix}"
+            )
         if missing_part_rows:
             rows_text = ", ".join(str(row) for row in missing_part_rows)
             suffix = "等" if len(missing_part_rows) == 10 else ""
@@ -691,13 +714,13 @@ def _schedule_group(
         row.row: [0.0] * len(periods) for row in group.eta_rows
     }
     warnings: list[str] = []
+    baseline = list(balance_baseline if balance_baseline is not None else group.balance.values)
     if not eligible:
-        if any(value < 0 for value in group.balance.values):
+        if any(value < 0 for value in baseline):
             warnings.append(
-                f"{group.balance.row} 列有負 Balance，但沒有 OPO > 0 的有效 ETA Vendor Code，未新增 ETA"
+                f"{group.balance.row} 列有負 Balance，但沒有可排程的有效 ETA，未新增 ETA"
             )
         return schedules, warnings
-    baseline = list(balance_baseline if balance_baseline is not None else group.balance.values)
     generated = [0.0] * len(periods)
     row_opo = {
         row.row: row.opo for row in eligible
@@ -1109,6 +1132,19 @@ def generate_raken_ctb(
 
         all_schedules: dict[int, list[float]] = {}
         warnings: list[str] = []
+        grouped_eta_rows = {
+            row.row
+            for group in groups
+            for row in group.eta_rows
+        }
+        unmatched_eta_rows = {
+            row.row
+            for row in rows
+            if row.row_type == "eta"
+            and row.opo is not None
+            and row.opo > 0
+            and row.row not in grouped_eta_rows
+        }
         missing_moq_rows = {
             row.row
             for row in rows
@@ -1121,6 +1157,21 @@ def generate_raken_ctb(
             warnings.append(
                 f"{len(missing_moq_rows)} 列 ETA 缺少 MOQ 資訊，已標註且不排程"
             )
+        eta_warning_by_row: dict[int, str] = {}
+        for row in rows:
+            if row.row_type != "eta" or row.opo is None or row.opo <= 0:
+                continue
+            if row.row in unmatched_eta_rows:
+                eta_warning_by_row[row.row] = _UNMATCHED_ETA_MESSAGE
+                continue
+            invalid_vendor = not row.vendor_code
+            invalid_moq = row.moq is None or row.moq <= 0
+            if invalid_vendor and invalid_moq:
+                eta_warning_by_row[row.row] = _INVALID_VENDOR_AND_MOQ_MESSAGE
+            elif invalid_moq:
+                eta_warning_by_row[row.row] = _MISSING_MOQ_MESSAGE
+            elif invalid_vendor:
+                eta_warning_by_row[row.row] = _INVALID_VENDOR_CODE_MESSAGE
         for group in groups:
             baseline, used_fallback = _formula_balance_baseline(
                 group,
@@ -1141,6 +1192,22 @@ def generate_raken_ctb(
             )
             all_schedules.update(schedules)
             warnings.extend(group_warnings)
+            if (
+                any(value < 0 for value in baseline)
+                and not any(
+                    row.vendor_code
+                    and row.opo is not None
+                    and row.opo > 0
+                    and row.moq is not None
+                    and row.moq > 0
+                    for row in group.eta_rows
+                )
+                and group.eta_rows
+            ):
+                eta_warning_by_row.setdefault(
+                    group.eta_rows[0].row,
+                    _NO_ELIGIBLE_ETA_MESSAGE,
+                )
 
         for row in rows:
             if row.row_type == "demand":
@@ -1154,9 +1221,9 @@ def generate_raken_ctb(
                     generated_row,
                     blank_zeros=True,
                 )
-                if row.row in missing_moq_rows and period_columns:
+                if row.row in eta_warning_by_row and period_columns:
                     warning_cell = target_ws.cell(row.row, period_columns[0])
-                    warning_cell.value = _MISSING_MOQ_MESSAGE
+                    warning_cell.value = eta_warning_by_row[row.row]
                     warning_cell.font = Font(color="FFFF0000")
 
         _apply_quantity_formats(target_ws, layout, source_ws.max_row)
